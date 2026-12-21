@@ -1,11 +1,13 @@
 """Look up grid tariffs and national charges in Energinet's open DatahubPricelist.
 
-Usage:  python find_tariffs.py            (searches for "dinel")
-        python find_tariffs.py radius     (any part of a grid company's name)
+Usage:  python find_tariffs.py                  (searches for "dinel")
+        python find_tariffs.py radius           (any part of a grid company's name)
+        python find_tariffs.py 5790000610099    (a GLN number: skips the search)
 Needs:  pip install requests pandas
 """
 import json
 import sys
+import time
 
 import pandas as pd
 import requests
@@ -17,9 +19,18 @@ today = pd.Timestamp.today().normalize()
 
 
 def get(**params):
-    r = requests.get(URL, params=params, timeout=90)
-    r.raise_for_status()
-    return r.json()["records"]
+    """GET with automatic waiting when the service says 'too many requests' (429)."""
+    for attempt in range(5):
+        r = requests.get(URL, params=params, timeout=90)
+        if r.status_code == 429:
+            wait = int(r.headers.get("Retry-After", 65))
+            print(f"  (rate limit reached, waiting {wait} s and trying again...)")
+            time.sleep(wait)
+            continue
+        r.raise_for_status()
+        time.sleep(2)  # be gentle with the service
+        return r.json()["records"]
+    raise SystemExit("Still rate limited. Wait a few minutes and run the script again.")
 
 
 def runs(prices):
@@ -51,17 +62,21 @@ def show(records, title):
         print("(no current records found)")
 
 
-# 1. Find the grid company and its GLN number
-print(f"Searching for grid companies matching '{name}' ...")
-rows = get(limit=0, columns="ChargeOwner,GLN_Number", filter=json.dumps({"ChargeType": ["D03"]}))
-owners = pd.DataFrame(rows).drop_duplicates()
-hits = owners[owners["ChargeOwner"].str.contains(name, case=False, na=False)]
-if hits.empty:
-    sys.exit("No grid company found. Try another part of the name.")
-print(hits.to_string(index=False))
+# 1. Find the grid company and its GLN number (skipped if a GLN number was given)
+if name.isdigit():
+    glns = [name]
+else:
+    print(f"Searching for grid companies matching '{name}' ...")
+    rows = get(limit=0, columns="ChargeOwner,GLN_Number", filter=json.dumps({"ChargeType": ["D03"]}))
+    owners = pd.DataFrame(rows).drop_duplicates()
+    hits = owners[owners["ChargeOwner"].str.contains(name, case=False, na=False)]
+    if hits.empty:
+        sys.exit("No grid company found. Try another part of the name.")
+    print(hits.to_string(index=False))
+    glns = list(hits["GLN_Number"].unique())
 
 # 2. Its tariffs
-for gln in hits["GLN_Number"].unique():
+for gln in glns:
     recs = get(limit=0, filter=json.dumps({"GLN_Number": [gln], "ChargeType": ["D03"]}))
     show(recs, f"Grid tariffs, GLN {gln}")
 

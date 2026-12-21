@@ -6,6 +6,7 @@ and state taxes, with a finder for the cheapest charging window.
 from __future__ import annotations
 
 import json
+import time
 from datetime import time as dtime
 
 import numpy as np
@@ -17,6 +18,11 @@ import streamlit as st
 TZ = "Europe/Copenhagen"
 SLOT = pd.Timedelta(minutes=15)
 EDS_URL = "https://api.energidataservice.dk/dataset/DayAheadPrices"
+DATAHUB_URL = "https://api.energidataservice.dk/dataset/DatahubPricelist"
+DINEL_GLN = "5790000610099"      # DinEl A/S (grid company, AURA's area)
+ENERGINET_GLN = "5790000432752"  # Energinet: transmission tariff, system tariff, electricity tax
+GRID_CODE = "TCL<100_02"         # "Nettarif C time"
+NATIONAL_CODES = ["40000", "41000", "EA-001"]
 BAND_NAMES = ["low", "high", "peak"]
 BLUE, DARK = "#1473e6", "#1c1f22"
 
@@ -94,10 +100,72 @@ def load_prices():
     raise RuntimeError(" → ".join(errors))
 
 
+@st.cache_resource
+def _tariff_store():
+    return {"t": 0.0, "data": None, "err": None, "err_t": 0.0}
+
+
+def load_tariffs():
+    """Grid tariff (DinEl) and national charges from Energinet's DatahubPricelist.
+
+    One small request, kept for 24 hours. A failure is remembered for 5 minutes so the
+    service is not hammered. Returns (records or None, error text or None).
+    """
+    store, now = _tariff_store(), time.time()
+    if store["data"] is not None and now - store["t"] < 86400:
+        return store["data"], None
+    if store["err"] and now - store["err_t"] < 300:
+        return store["data"], store["err"]
+    try:
+        params = {
+            "limit": 0,
+            "filter": json.dumps({"GLN_Number": [DINEL_GLN, ENERGINET_GLN],
+                                  "ChargeTypeCode": [GRID_CODE] + NATIONAL_CODES}),
+        }
+        r = requests.get(DATAHUB_URL, params=params, timeout=30)
+        r.raise_for_status()
+        recs = []
+        for x in r.json().get("records", []):
+            p = [x.get(f"Price{i}") for i in range(1, 25)]
+            if p[0] is None:
+                continue
+            p = [float(v) if v is not None else float(p[0]) for v in p]  # flat rates only fill Price1
+            recs.append({
+                "code": x["ChargeTypeCode"],
+                "from": pd.Timestamp(x["ValidFrom"]),
+                "to": pd.Timestamp(x["ValidTo"]) if x.get("ValidTo") else pd.Timestamp.max,
+                "prices": p,
+            })
+        if not any(x["code"] == GRID_CODE for x in recs):
+            raise ValueError("no grid tariff records found")
+        store.update(t=now, data=recs, err=None)
+        return recs, None
+    except Exception as e:  # noqa: BLE001
+        store.update(err=str(e), err_t=now)
+        return store["data"], store["err"]
+
+
+def live_rates(recs, date):
+    """Hourly grid tariff and state charges for one date, kr/kWh with VAT (or None if unpublished)."""
+    ts = pd.Timestamp(date)
+
+    def pick(code):
+        c = [x for x in recs if x["code"] == code and x["from"] <= ts < x["to"]]
+        return max(c, key=lambda x: x["from"]) if c else None
+
+    grid, nat = pick(GRID_CODE), [pick(c) for c in NATIONAL_CODES]
+    if grid is None or any(n is None for n in nat):
+        return None
+    return {
+        "grid": np.array(grid["prices"]) * 1.25,
+        "state": sum(np.array(n["prices"]) for n in nat) * 1.25,
+    }
+
+
 # ----------------------------------------------------------------------------
 # Price model
 # ----------------------------------------------------------------------------
-def add_prices(df: pd.DataFrame, s: dict) -> pd.DataFrame:
+def add_prices(df: pd.DataFrame, s: dict, recs=None) -> pd.DataFrame:
     """Add electricity part, tariff part and total (kr/kWh, all with VAT)."""
     d = df.copy()
     d["start"] = d["start"].dt.tz_convert(TZ)
@@ -109,7 +177,20 @@ def add_prices(df: pd.DataFrame, s: dict) -> pd.DataFrame:
     grid = np.array([rates[bool(w)][b] for w, b in zip(winter, band)])
     d["band"] = band
     d["elec"] = d["mwh"] / 1000 * 1.25 + s["addon"] / 100  # spot with VAT + add-on (VAT incl.)
-    d["tariff"] = (grid + s["state"]) / 100 if s["total"] else 0.0
+    tariff = (grid + s["state"]) / 100 if s["total"] else np.zeros(len(d))
+    live = np.zeros(len(d), dtype=bool)
+    if s["total"] and recs:  # replace the typed rates with Energinet's wherever they are published
+        dates = d["start"].dt.tz_localize(None).dt.normalize().to_numpy()
+        cache = {}
+        for i, (dt_, h) in enumerate(zip(dates, hour)):
+            if dt_ not in cache:
+                cache[dt_] = live_rates(recs, dt_)
+            lr = cache[dt_]
+            if lr is not None:
+                tariff[i] = lr["grid"][h] + lr["state"][h]
+                live[i] = True
+    d["tariff"] = tariff
+    d["live"] = live
     d["price"] = d["elec"] + d["tariff"]
     return d
 
@@ -150,14 +231,21 @@ with st.sidebar:
     by = st.time_input("Finished by", value=dtime(7, 0)) if use_deadline else None
     addon = st.number_input("Supplier add-on (øre/kWh, VAT included)", 0.0, 200.0, 10.0, 0.5)
     total = st.checkbox("Include transport and taxes", value=True)
-    with st.expander("Transport and tax rates (øre/kWh, VAT included)"):
-        st.caption("DinEl Tarif C. Low 00–06, high 06–17 and 21–24, peak 17–21.")
+    live_mode = st.radio(
+        "Transport and tax rates",
+        ["Live from Energinet", "My own values"],
+        help="Live: DinEl's grid tariff and the national charges are read from Energinet's open data "
+             "and update by themselves. Own values: the numbers below are used.",
+    ) == "Live from Energinet"
+    with st.expander("My own values (øre/kWh, VAT included)"):
+        st.caption("Used when 'My own values' is chosen, or as a backup if live data is missing. "
+                   "DinEl Tarif C: low 00–06, high 06–17 and 21–24, peak 17–21.")
         st.markdown("**Winter (Oct–Mar)**")
         w1, w2, w3 = st.columns(3)
         winter = [
-            w1.number_input("Low", 0.0, 500.0, 7.69, 0.01, key="wl"),
-            w2.number_input("High", 0.0, 500.0, 23.08, 0.01, key="wh"),
-            w3.number_input("Peak", 0.0, 500.0, 69.24, 0.01, key="wp"),
+            w1.number_input("Low", 0.0, 500.0, 8.60, 0.01, key="wl"),
+            w2.number_input("High", 0.0, 500.0, 25.79, 0.01, key="wh"),
+            w3.number_input("Peak", 0.0, 500.0, 77.35, 0.01, key="wp"),
         ]
         st.markdown("**Summer (Apr–Sep)**")
         s1, s2, s3 = st.columns(3)
@@ -166,8 +254,8 @@ with st.sidebar:
             s2.number_input("High", 0.0, 500.0, 11.54, 0.01, key="sh"),
             s3.number_input("Peak", 0.0, 500.0, 30.00, 0.01, key="sp"),
         ]
-        state = st.number_input("State taxes and Energinet tariffs", 0.0, 500.0, 15.0, 0.01)
-        st.caption("Grid rates change at New Year. Check them against the electricity bill.")
+        state = st.number_input("State taxes and Energinet tariffs", 0.0, 500.0, 14.13, 0.01)
+        st.caption("Defaults are the 2027 winter rates. 2027 summer rates are not published yet.")
     if st.button("Refresh prices"):
         st.cache_data.clear()
 
@@ -191,7 +279,8 @@ st.caption(caption)
 
 now = pd.Timestamp.now(tz=TZ)
 today, tomorrow = now.date(), (now + pd.Timedelta(days=1)).date()
-d = add_prices(raw[raw["area"] == area], settings).reset_index(drop=True)
+recs, tariff_err = (load_tariffs() if (total and live_mode) else (None, None))
+d = add_prices(raw[raw["area"] == area], settings, recs if live_mode else None).reset_index(drop=True)
 
 
 def day_label(date) -> str:
@@ -232,6 +321,21 @@ else:
 for col, date, name in ((c2, today, "Today, average"), (c3, tomorrow, "Tomorrow, average")):
     sel = d[d["start"].dt.date == date]
     col.metric(name, f"{kr(sel['price'].mean())} kr" if len(sel) else ("After 13:00" if date == tomorrow else "–"))
+
+if total:
+    lr = live_rates(recs, today) if (recs and live_mode) else None
+    if not live_mode:
+        st.caption("Transport and tax rates: your own values.")
+    elif lr is not None:
+        st.caption(
+            f"Rates today from Energinet (øre/kWh, VAT included): grid low {lr['grid'][0]*100:.2f}, "
+            f"high {lr['grid'][12]*100:.2f}, peak {lr['grid'][18]*100:.2f}; "
+            f"state and Energinet charges {lr['state'][0]*100:.2f}."
+        )
+    if live_mode and tariff_err:
+        st.caption(f"Could not refresh live tariffs ({tariff_err}). Using the last known or your own values.")
+    elif live_mode and not d["live"].all():
+        st.caption("Some later hours have no published tariff yet, so your own values are used for them.")
 
 # ----------------------------------------------------------------------------
 # Chart: dark = transport and taxes, blue = electricity (like AURA)
