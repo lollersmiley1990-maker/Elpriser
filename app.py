@@ -227,6 +227,19 @@ def find_window(d: pd.DataFrame, hours: int, now: pd.Timestamp, deadline):
     return best
 
 
+def add_day_labels(fig, x_start, x_end, label):
+    """Day dividers, and each day's name centred above its part of the chart."""
+    for date in sorted({t.date() for t in pd.date_range(x_start.normalize(), x_end, freq="D")}):
+        midnight = pd.Timestamp(date)
+        if midnight > x_start:
+            fig.add_shape(type="line", x0=midnight, x1=midnight, xref="x", y0=0, y1=1, yref="paper",
+                          line=dict(color="#c4ccd0", width=1))
+        a, b = max(midnight, x_start), min(midnight + pd.Timedelta(days=1), x_end)
+        if b > a:
+            fig.add_annotation(x=a + (b - a) / 2, y=1, xref="x", yref="paper", yshift=6, text=f"<b>{label(date)}</b>",
+                               showarrow=False, xanchor="center", yanchor="bottom")
+
+
 # ----------------------------------------------------------------------------
 # Week ahead (estimate)
 # ----------------------------------------------------------------------------
@@ -382,7 +395,8 @@ def week_view(area, settings, live_mode, total, hours):
                     line=dict(color=[DARK if lbl == cheapest["label"] else "rgba(0,0,0,0)" for lbl in daily["label"]], width=2)),
         hovertext=[f"{lbl}: {kr(p)} kr/kWh ({c})" for lbl, p, c in zip(daily["label"], daily["price"], daily["conf"])],
         hoverinfo="text"))
-    fig.update_layout(height=300, margin=dict(l=10, r=10, t=30, b=10), plot_bgcolor="white",
+    fig.update_layout(height=300, margin=dict(l=10, r=10, t=40, b=10), plot_bgcolor="white", paper_bgcolor="white",
+                      font=dict(color=DARK),
                       title=dict(text="Average price per day (kr/kWh, all included) – fainter bars are less certain; outline = cheapest",
                                  font=dict(size=14)),
                       yaxis=dict(title="kr/kWh", gridcolor="#e3e8e6", rangemode="tozero"))
@@ -422,14 +436,10 @@ def week_view(area, settings, live_mode, total, hours):
     if best:
         fig.add_vrect(x0=best["start"].tz_localize(None), x1=best["end"].tz_localize(None),
                       fillcolor=DARK, opacity=0.10, line_width=0, layer="below")
-    first = x.iloc[0]
-    for day in sorted(d["day"].unique()):
-        mid = pd.Timestamp(day)
-        if mid > first:
-            fig.add_shape(type="line", x0=mid, x1=mid, xref="x", y0=0, y1=1, yref="paper", line=dict(color="#c4ccd0", width=1))
-        fig.add_annotation(x=max(mid, first), y=1, xref="x", yref="paper", text=f"<b>{pd.Timestamp(day):%a %d}</b>",
-                           showarrow=False, xanchor="left", yanchor="bottom")
-    fig.update_layout(barmode="overlay", height=400, margin=dict(l=10, r=10, t=40, b=10), plot_bgcolor="white",
+    add_day_labels(fig, x.iloc[0] - pd.Timedelta(minutes=30), x.iloc[-1] + pd.Timedelta(minutes=30),
+                   lambda day: f"{pd.Timestamp(day):%a %d %b}")
+    fig.update_layout(barmode="overlay", height=420, margin=dict(l=10, r=10, t=56, b=10),
+                      plot_bgcolor="white", paper_bgcolor="white", font=dict(color=DARK),
                       legend=dict(orientation="h", yanchor="top", y=-0.12, x=0),
                       yaxis=dict(title="kr/kWh", gridcolor="#e3e8e6", zerolinecolor="#9aa5a1"),
                       xaxis=dict(tickformat="%H", dtick=6 * 3600 * 1000, gridcolor="#eef1f0"), hovermode="closest")
@@ -449,6 +459,77 @@ def week_view(area, settings, live_mode, total, hours):
             "- The hour-by-hour shape from day 4 on is the typical weekly pattern; only the level of each day is forecast.\n"
             "The shaded band is where about 80% of outcomes fell. The 'finished by' setting is not used in this view."
         )
+
+
+def explain_view():
+    bundle = load_bundle() if fcore is not None else None
+    meta = (bundle or {}).get("meta", {})
+    n_rows = f"{meta['n_rows']:,}".replace(",", ".") if "n_rows" in meta else "about 150.000"
+    n_feat = len(bundle["feats"]) if bundle else "about 25"
+    upto = meta.get("trained_until", "the most recent download")
+
+    st.subheader("How the week-ahead forecast works")
+    st.markdown("##### What data was it trained on?")
+    st.markdown(
+        f"""
+- **Electricity prices:** hourly day-ahead spot prices for DK1 (West Denmark) from Energinet, January 2022 onwards. They give the recent price level and the typical weekly pattern. The model learns from examples starting in 2024.
+- **Past weather forecasts:** for 11 places (North Sea offshore wind, Thisted, Aalborg, Aarhus, Kolding, Hamburg, the German Bight, Lower Saxony, the Dutch coast, southern Norway and southern Sweden): temperature, wind at 10, 80 and 120 metres, solar radiation and cloud cover. Each hour is included as it was forecast **1 to 7 days earlier**, from Open-Meteo's archive, so the model learns how reliable an old forecast really is. January to March 2024 is partly missing.
+- **Calendar:** hour, weekday, month and Danish public holidays.
+- **Size:** {n_rows} training examples (one per target hour and forecast day), {n_feat} input variables, data up to {upto}.
+- **Not included:** gas, coal and CO₂ prices, Norwegian and Swedish reservoir levels, power plant outages, the actual wind output, and neighbouring countries' electricity prices. The average price of the last 7 days stands in for most of these.
+"""
+    )
+    st.markdown("##### The same story three ways")
+    t5, tme, tcs = st.tabs(["Like I'm 5", "Mechanical engineer", "Computer scientist"])
+    with t5:
+        st.write(
+            "Think of electricity like ice cream on a beach. When lots of it is made, it's cheap, and when there's "
+            "hardly any, it costs more. Windmills in Denmark, Germany and the Netherlands make lots of electricity on "
+            "windy days, so the price drops. When it's calm, dark and cold and everyone is cooking dinner, there isn't "
+            "enough, so the price goes up. We showed a computer almost three years of what the weather forecast said and "
+            "what the price turned out to be, hour by hour, and it learned the pattern, a bit like learning that dark "
+            "clouds usually mean rain. Each day it looks at the newest weather forecast and the latest prices and guesses "
+            "the price for every hour of the next days. Tomorrow's guess is pretty good. A guess for next week is like the "
+            "weather forecast for next week: a helpful hint, not a promise. That is why the later days are faded and "
+            "have a grey band showing where the price will probably end up."
+        )
+    with tme:
+        st.write(
+            "Think of the spot price as the output of a system that is too complex to model from first principles, but "
+            "whose main inputs you can estimate. It is the clearing price of a merit-order stack: nearly free wind and "
+            "solar shift the supply curve to the right and push the price down, while cold, calm, dark evenings push "
+            "demand up the steep end of the curve. Instead of modelling the stack, we fit an empirical map, a "
+            "data-driven look-up table built from many small decision trees, from the boundary conditions (forecast wind "
+            "speed offshore and over Jutland, Germany, the Netherlands and Sweden, solar irradiance, temperature, hour, "
+            "weekday, holidays) to the price. The price is expressed as a deviation from its 7-day average, which acts "
+            "as the operating point and carries everything we cannot measure, such as fuel prices. Errors in the "
+            "boundary conditions propagate to the output: a one-day weather forecast is accurate, but a seven-day wind "
+            "forecast is only weakly related to what actually happens. So the average price error grows from about 19 "
+            "øre/kWh two days ahead to about 26 øre/kWh a week ahead, and the grey band is a tolerance interval, like a "
+            "measurement uncertainty, calibrated on the most recent 90 days so that roughly 80% of outcomes fall inside it."
+        )
+    with tcs:
+        st.write(
+            f"It is a supervised regression on a panel of (origin day D, target hour, lead k = 2…7) examples, "
+            f"{n_rows} rows in total, where each hour appears once per lead. The target is price minus the trailing "
+            f"7-day mean known at D+1. The {n_feat} features are: calendar variables, the lead, the price 168 hours "
+            "earlier, trailing 7- and 30-day means, the 7-day mean for that hour of day, tomorrow's price for that hour, "
+            "and weather aggregated over the 11 grid points, taken from the archived forecast issued k days before the "
+            "target (Open-Meteo Previous Runs). That matches how the model is used live and avoids look-ahead leakage. "
+            "The weather features are DK, German, Dutch and Swedish wind, offshore wind, DK and German solar radiation, "
+            "cloud cover, temperature, and 24 h and 72 h rolling wind means. The model is scikit-learn's "
+            "HistGradientBoostingRegressor with L1 loss, 300 iterations, learning rate 0.05, 31 leaves, minimum leaf "
+            "size 60, L2 regularisation 2 and native NaN handling. The 80% interval comes from two quantile models "
+            "(τ = 0.1 and 0.9) trained on data older than 90 days, then widened per lead by a split-conformal correction, "
+            "the 0.85-quantile of non-conformity scores on the last 90 days. A walk-forward backtest with quarterly refits "
+            "(Jan 2025 to Dec 2026, 103,818 forecasts) gave MAE 19.2 to 26.5 øre/kWh for D+2 to D+7 against 25.8 to 29.1 "
+            "for the best simple baseline (hourly profile of the last 7 days), 80 to 82% empirical coverage, and "
+            "a rank correlation of 0.68 when ordering the six forecast days. From D+4 the app replaces the model's hourly "
+            "shape with the 7-day profile, since the hybrid was better at picking charging windows. Limitations: no "
+            "fuel, carbon, hydro, outage or interconnector features, only one price regime (2024 to 2026), and live "
+            "inference feeds the latest forecast in as every lead's input."
+        )
+    st.caption("Accuracy figures come from the backtest in `forecast/backtest.py`. The model is retrained from time to time.")
 
 
 def find_window_hourly(d: pd.DataFrame, hours: int, now: pd.Timestamp):
@@ -518,7 +599,11 @@ settings = {"addon": addon, "total": total, "winter": winter, "summer": summer, 
 # Main page
 # ----------------------------------------------------------------------------
 st.title("⚡ Electricity price for charging")
-view = st.radio("View", ["Today and tomorrow", "Week ahead (estimate)"], horizontal=True, label_visibility="collapsed")
+view = st.radio("View", ["Today and tomorrow", "Week ahead (estimate)", "How the forecast works"], horizontal=True,
+                label_visibility="collapsed")
+if view.startswith("How"):
+    explain_view()
+    st.stop()
 if view.startswith("Week"):
     week_view(area, settings, live_mode, total, hours)
     st.stop()
@@ -622,23 +707,18 @@ if w:
 fig.add_shape(type="line", x0=now.tz_localize(None), x1=now.tz_localize(None), xref="x",
               y0=0, y1=1, yref="paper", line=dict(color=DARK, width=1.5, dash="dot"))
 
-first_ts = local.iloc[0]
-for date in sorted(local.dt.date.unique()):
-    midnight = pd.Timestamp(date)
-    xpos = max(midnight, first_ts)
-    if midnight > first_ts:
-        fig.add_shape(type="line", x0=midnight, x1=midnight, xref="x", y0=0, y1=1, yref="paper",
-                      line=dict(color="#c4ccd0", width=1))
-    fig.add_annotation(x=xpos, y=1, xref="x", yref="paper", text=f"<b>{day_label(date).capitalize()}</b>",
-                       showarrow=False, xanchor="left", yanchor="bottom")
+add_day_labels(fig, local.iloc[0], local.iloc[-1] + SLOT, lambda date: day_label(date).capitalize())
 
 fig.update_layout(
     height=420,
-    margin=dict(l=10, r=10, t=40, b=10),
+    margin=dict(l=10, r=10, t=56, b=10),
     legend=dict(orientation="h", yanchor="top", y=-0.12, x=0),
     yaxis=dict(title="kr/kWh", gridcolor="#e3e8e6", zerolinecolor="#9aa5a1"),
     xaxis=dict(tickformat="%H:%M", dtick=3 * 3600 * 1000, gridcolor="#eef1f0"),
     plot_bgcolor="white",
+    paper_bgcolor="white",
+    font=dict(color=DARK),
+    
     hovermode="closest",
 )
 st.plotly_chart(fig, width="stretch")
