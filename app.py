@@ -231,9 +231,17 @@ def find_window(d: pd.DataFrame, hours: int, now: pd.Timestamp, deadline):
 # Week ahead (estimate)
 # ----------------------------------------------------------------------------
 @st.cache_resource
-def load_bundle():
+def _read_model(mtime: float):
     import joblib
-    return joblib.load(MODEL_PATH) if MODEL_PATH.exists() else None
+    return joblib.load(MODEL_PATH)
+
+
+def load_bundle():
+    """The trained model, or None if the file is missing. A missing file is never cached, and a
+    new model file is picked up automatically (the cache key is the file's modification time)."""
+    if not MODEL_PATH.exists():
+        return None
+    return _read_model(MODEL_PATH.stat().st_mtime)
 
 
 @st.cache_data(ttl=1800, show_spinner="Loading price history…")
