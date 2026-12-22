@@ -3,3 +3,6 @@ pandas>=2.0
 numpy>=1.26
 plotly>=5.20
 requests>=2.31
+scikit-learn==1.7.2   # must match the version used to train forecast/model.joblib
+joblib>=1.3
+holidays>=0.50

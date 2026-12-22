@@ -6,8 +6,10 @@ and state taxes, with a finder for the cheapest charging window.
 from __future__ import annotations
 
 import json
+import sys
 import time
 from datetime import time as dtime
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -27,6 +29,15 @@ BAND_NAMES = ["low", "high", "peak"]
 BLUE, DARK = "#1473e6", "#1c1f22"
 
 st.set_page_config(page_title="Charging prices – Denmark", page_icon="⚡", layout="wide")
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "forecast"))
+try:  # the week-ahead view needs scikit-learn; the rest of the app works without it
+    import fcore
+except Exception as _e:  # noqa: BLE001
+    fcore, _fcore_error = None, str(_e)
+MODEL_PATH = HERE / "forecast" / "model.joblib"
+OPEN_METEO = "https://api.open-meteo.com/v1/forecast"
 
 
 def kr(x: float) -> str:
@@ -217,6 +228,240 @@ def find_window(d: pd.DataFrame, hours: int, now: pd.Timestamp, deadline):
 
 
 # ----------------------------------------------------------------------------
+# Week ahead (estimate)
+# ----------------------------------------------------------------------------
+@st.cache_resource
+def load_bundle():
+    import joblib
+    return joblib.load(MODEL_PATH) if MODEL_PATH.exists() else None
+
+
+@st.cache_data(ttl=1800, show_spinner="Loading price history…")
+def load_history() -> pd.Series:
+    """DK1 hourly day-ahead prices (DKK/MWh) for the last 45 days, plus tomorrow if published."""
+    today = pd.Timestamp.now(tz=TZ).normalize().tz_localize(None)
+    params = {
+        "start": str((today - pd.Timedelta(days=45)).date()),
+        "end": str((today + pd.Timedelta(days=2)).date()),
+        "sort": "TimeUTC", "limit": 0, "columns": "TimeUTC,DayAheadPriceDKK",
+        "filter": json.dumps({"PriceArea": ["DK1"]}),
+    }
+    for _ in range(3):
+        r = requests.get(EDS_URL, params=params, timeout=30)
+        if r.status_code == 429:
+            time.sleep(5)
+            continue
+        r.raise_for_status()
+        break
+    else:
+        raise RuntimeError("the price service is rate limiting; try again in a minute")
+    df = pd.DataFrame(r.json()["records"])
+    df = df[df["DayAheadPriceDKK"].notna()]
+    hour = pd.to_datetime(df["TimeUTC"], utc=True).dt.floor("60min")
+    return df["DayAheadPriceDKK"].astype(float).groupby(hour).mean().sort_index()
+
+
+@st.cache_data(ttl=3 * 3600, show_spinner="Loading weather forecast…")
+def load_weather_now() -> pd.DataFrame:
+    """Current Open-Meteo forecast for the weather points the model uses (free, no key)."""
+    names = list(fcore.LOCATIONS)
+    params = {
+        "latitude": ",".join(str(fcore.LOCATIONS[n][0]) for n in names),
+        "longitude": ",".join(str(fcore.LOCATIONS[n][1]) for n in names),
+        "hourly": ",".join(fcore.VARIABLES), "forecast_days": 9, "past_days": 3,
+        "timezone": "UTC", "wind_speed_unit": "ms",
+    }
+    r = requests.get(OPEN_METEO, params=params, timeout=60)
+    r.raise_for_status()
+    js = r.json()
+    js = js if isinstance(js, list) else [js]
+    frames = []
+    for name, item in zip(names, js):
+        h = item["hourly"]
+        d = pd.DataFrame({"time_utc": pd.to_datetime(h["time"], utc=True)})
+        for v in fcore.VARIABLES:
+            d[f"{v}_d2"] = h[v]      # the model reads the current forecast as its "days ahead" input
+        d.insert(1, "location", name)
+        frames.append(d)
+    return pd.concat(frames, ignore_index=True)
+
+
+@st.cache_data(ttl=1800, show_spinner="Calculating the forecast…")
+def week_forecast(_bundle, _hist, _wx, tick):
+    return fcore.forecast_week(_bundle, _hist, _wx)
+
+
+def conf_label(kind: str, lead: int) -> str:
+    return "known" if kind == "known" else "good" if lead <= 3 else "fair" if lead == 4 else "rough"
+
+
+def week_view(area, settings, live_mode, total, hours):
+    if fcore is None:
+        st.error(f"The forecast code could not be loaded: {_fcore_error}")
+        return
+    if area != "DK1":
+        st.info("The week-ahead forecast is built for DK1 (West Denmark). Choose DK1 in the sidebar.")
+        return
+    bundle = load_bundle()
+    if bundle is None:
+        st.info("No forecast model found. Run `train_final.py` and add `forecast/model.joblib` to the repository.")
+        return
+    try:
+        hist, wx = load_history(), load_weather_now()
+        res = week_forecast(bundle, hist, wx, int(time.time() // 1800))
+    except Exception as e:  # noqa: BLE001
+        st.error(f"Could not make the forecast: {e}")
+        return
+
+    now = pd.Timestamp.now(tz=TZ)
+    today = now.normalize().tz_localize(None)
+    fc, last_known = res["forecast"], res["last_known_day"]
+    meta = bundle.get("meta", {})
+    st.caption(
+        f"Estimate from weather forecasts and recent prices. Model trained on data up to {meta.get('trained_until', '?')}. "
+        "Reliable for the next 2–3 days, rough further out."
+    )
+    if res["wind_missing"] > 0.2:
+        st.warning("Part of the weather forecast is missing, so the estimate is less reliable than usual.")
+    if meta.get("trained_until") and (today - pd.Timestamp(meta["trained_until"])).days > 75:
+        st.warning("The model is more than 2 months old. Retraining it keeps the estimate sharp.")
+
+    parts = []
+    if last_known > today:  # tomorrow's prices are published: use them as they are
+        loc = hist.index.tz_convert(TZ).tz_localize(None).normalize()
+        k = hist[loc == last_known]
+        parts.append(pd.DataFrame({"area": "DK1", "start": k.index, "mwh": k.to_numpy(), "lo": k.to_numpy(),
+                                   "hi": k.to_numpy(), "kind": "known", "lead": 1}))
+    parts.append(pd.DataFrame({"area": "DK1", "start": fc["time_utc"], "mwh": fc["fc"], "lo": fc["lo"],
+                               "hi": fc["hi"], "kind": "estimate", "lead": fc["lead"]}))
+    wk = pd.concat(parts, ignore_index=True)
+    wk = wk[wk["start"] + SLOT * 4 > now.tz_convert("UTC")]
+
+    recs, tariff_err = (load_tariffs() if (total and live_mode) else (None, None))
+    d = add_prices(wk, settings, recs if live_mode else None).reset_index(drop=True)
+    addon_kr = settings["addon"] / 100
+    d["lo_total"] = d["lo"] / 1000 * 1.25 + addon_kr + d["tariff"]
+    d["hi_total"] = d["hi"] / 1000 * 1.25 + addon_kr + d["tariff"]
+    d["day"] = d["start"].dt.tz_localize(None).dt.normalize()
+    d["conf"] = [conf_label(k, int(ld)) for k, ld in zip(d["kind"], d["lead"])]
+    # hourly rows: the model works hourly, so a "slot" here is one hour
+    d["end"] = d["start"] + pd.Timedelta(hours=1)
+
+    daily = d.groupby("day").agg(price=("price", "mean"), kind=("kind", "first"), lead=("lead", "first"),
+                                 n=("price", "size")).reset_index()
+    daily = daily[daily["n"] >= 20]
+    daily["conf"] = [conf_label(k, int(ld)) for k, ld in zip(daily["kind"], daily["lead"])]
+    daily["label"] = daily["day"].dt.strftime("%a %d %b")
+    cheapest = daily.loc[daily["price"].idxmin()]
+
+    # --- best window over the whole week, and per day
+    best = find_window_hourly(d, hours, now)
+    c1, c2 = st.columns(2)
+    c1.metric("Cheapest day", f"{cheapest['label']}")
+    c1.caption(f"{kr(cheapest['price'])} kr/kWh on average ({cheapest['conf']})")
+    if best:
+        sub = d.iloc[best["i"]: best["i"] + best["n"]]
+        c2.metric(f"Cheapest {hours}-hour window", f"{best['start']:%a %H:%M} – {best['end']:%H:%M}")
+        c2.caption(f"{kr(best['avg'])} kr/kWh, likely {kr(sub['lo_total'].mean())}–{kr(sub['hi_total'].mean())} ({sub['conf'].iloc[0]})")
+    else:
+        c2.metric(f"Cheapest {hours}-hour window", "–")
+
+    # --- daily bars
+    opacity = {"known": 1.0, "good": 0.85, "fair": 0.6, "rough": 0.4}
+    fig = go.Figure(go.Bar(
+        x=daily["label"], y=daily["price"], text=[kr(v) for v in daily["price"]], textposition="outside",
+        marker=dict(color=BLUE, opacity=[opacity[c] for c in daily["conf"]],
+                    line=dict(color=[DARK if lbl == cheapest["label"] else "rgba(0,0,0,0)" for lbl in daily["label"]], width=2)),
+        hovertext=[f"{lbl}: {kr(p)} kr/kWh ({c})" for lbl, p, c in zip(daily["label"], daily["price"], daily["conf"])],
+        hoverinfo="text"))
+    fig.update_layout(height=300, margin=dict(l=10, r=10, t=30, b=10), plot_bgcolor="white",
+                      title=dict(text="Average price per day (kr/kWh, all included) – fainter bars are less certain; outline = cheapest",
+                                 font=dict(size=14)),
+                      yaxis=dict(title="kr/kWh", gridcolor="#e3e8e6", rangemode="tozero"))
+    st.plotly_chart(fig, width="stretch")
+
+    # --- best window per day
+    rows = []
+    for day, g in d.groupby("day"):
+        g = g.reset_index(drop=True)
+        if len(g) < 20:
+            continue
+        w = find_window_hourly(g, hours, now)
+        if not w:
+            continue
+        s = g.iloc[w["i"]: w["i"] + w["n"]]
+        rows.append({"Day": f"{day:%a %d %b}", "Cheapest window": f"{w['start']:%H:%M} – {w['end']:%H:%M}",
+                     "Average (kr/kWh)": kr(w["avg"]),
+                     "Likely range": f"{kr(s['lo_total'].mean())} – {kr(s['hi_total'].mean())}",
+                     "Certainty": s["conf"].iloc[0]})
+    st.markdown(f"**Cheapest {hours}-hour window each day**")
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+
+    # --- hourly chart with uncertainty band
+    x = d["start"].dt.tz_localize(None) + pd.Timedelta(minutes=30)
+    op = np.array([opacity[c] for c in d["conf"]])
+    tips = [f"{r.start:%a %H:%M} – {kr(r.price)} kr/kWh ({r.conf}; likely {kr(r.lo_total)}–{kr(r.hi_total)})" for r in d.itertuples()]
+    fig = go.Figure()
+    fig.add_scatter(x=x, y=d["lo_total"], mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip")
+    fig.add_scatter(x=x, y=d["hi_total"], mode="lines", line=dict(width=0), fill="tonexty",
+                    fillcolor="rgba(20,115,230,0.15)", name="Likely range (80%)", hoverinfo="skip")
+    bw = 3600 * 1000 * 0.9
+    if total:
+        fig.add_bar(x=x, y=d["tariff"], base=0, width=bw, name="Transport and taxes",
+                    marker=dict(color=DARK, opacity=op), hovertext=tips, hoverinfo="text")
+    fig.add_bar(x=x, y=d["elec"], base=d["tariff"], width=bw, name="Electricity",
+                marker=dict(color=BLUE, opacity=op), hovertext=tips, hoverinfo="text")
+    if best:
+        fig.add_vrect(x0=best["start"].tz_localize(None), x1=best["end"].tz_localize(None),
+                      fillcolor=DARK, opacity=0.10, line_width=0, layer="below")
+    first = x.iloc[0]
+    for day in sorted(d["day"].unique()):
+        mid = pd.Timestamp(day)
+        if mid > first:
+            fig.add_shape(type="line", x0=mid, x1=mid, xref="x", y0=0, y1=1, yref="paper", line=dict(color="#c4ccd0", width=1))
+        fig.add_annotation(x=max(mid, first), y=1, xref="x", yref="paper", text=f"<b>{pd.Timestamp(day):%a %d}</b>",
+                           showarrow=False, xanchor="left", yanchor="bottom")
+    fig.update_layout(barmode="overlay", height=400, margin=dict(l=10, r=10, t=40, b=10), plot_bgcolor="white",
+                      legend=dict(orientation="h", yanchor="top", y=-0.12, x=0),
+                      yaxis=dict(title="kr/kWh", gridcolor="#e3e8e6", zerolinecolor="#9aa5a1"),
+                      xaxis=dict(tickformat="%H", dtick=6 * 3600 * 1000, gridcolor="#eef1f0"), hovermode="closest")
+    st.plotly_chart(fig, width="stretch")
+    if tariff_err and live_mode and total:
+        st.caption(f"Could not refresh live tariffs ({tariff_err}). Using the last known or your own values.")
+    with st.expander("How reliable is this?"):
+        st.markdown(
+            "Tested on 2025–2026, standing on each day as if the forecast was new:\n"
+            "- The average error on the spot price was about 19 øre/kWh two days ahead and 26 øre/kWh a week ahead "
+            "(prices swing about 38 øre around their average).\n"
+            "- The model found the cheapest day of the six in 56% of the weeks, and one of the two cheapest in 82% "
+            "(guessing gives 17% and 33%).\n"
+            "- Choosing the cheapest window of the week, instead of only looking at tomorrow's known prices, would have "
+            "cost about 11 øre/kWh less if the car can wait 3 days, and about 20 øre/kWh less if it can wait 7 days "
+            "(spot price, before VAT).\n"
+            "- The hour-by-hour shape from day 4 on is the typical weekly pattern; only the level of each day is forecast.\n"
+            "The shaded band is where about 80% of outcomes fell. The 'finished by' setting is not used in this view."
+        )
+
+
+def find_window_hourly(d: pd.DataFrame, hours: int, now: pd.Timestamp):
+    """Cheapest run of `hours` consecutive hours (data is hourly here), starting from now."""
+    n = hours
+    if len(d) < n:
+        return None
+    starts, ends = list(d["start"]), list(d["end"])
+    csum = np.concatenate([[0.0], np.cumsum(d["price"].to_numpy())])
+    best = None
+    for i in range(len(d) - n + 1):
+        j = i + n - 1
+        if ends[i] <= now or starts[j] - starts[i] != pd.Timedelta(hours=n - 1):
+            continue
+        avg = (csum[i + n] - csum[i]) / n
+        if best is None or avg < best["avg"] - 1e-9:
+            best = {"i": i, "n": n, "avg": avg, "start": starts[i], "end": ends[j]}
+    return best
+
+
+# ----------------------------------------------------------------------------
 # Sidebar
 # ----------------------------------------------------------------------------
 with st.sidebar:
@@ -265,6 +510,10 @@ settings = {"addon": addon, "total": total, "winter": winter, "summer": summer, 
 # Main page
 # ----------------------------------------------------------------------------
 st.title("⚡ Electricity price for charging")
+view = st.radio("View", ["Today and tomorrow", "Week ahead (estimate)"], horizontal=True, label_visibility="collapsed")
+if view.startswith("Week"):
+    week_view(area, settings, live_mode, total, hours)
+    st.stop()
 
 try:
     raw, source, fetched, errors = load_prices()
