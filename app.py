@@ -206,8 +206,8 @@ def add_prices(df: pd.DataFrame, s: dict, recs=None) -> pd.DataFrame:
     return d
 
 
-def find_window(d: pd.DataFrame, hours: int, now: pd.Timestamp, deadline):
-    n = hours * 4
+def find_window(d: pd.DataFrame, hours: int, now: pd.Timestamp, deadline, slot=SLOT):
+    n = int(round(pd.Timedelta(hours=hours) / slot))
     if len(d) < n:
         return None
     starts, ends = list(d["start"]), list(d["end"])
@@ -217,7 +217,7 @@ def find_window(d: pd.DataFrame, hours: int, now: pd.Timestamp, deadline):
         j = i + n - 1
         if ends[i] <= now:
             continue
-        if starts[j] - starts[i] != (n - 1) * SLOT:
+        if starts[j] - starts[i] != (n - 1) * slot:
             continue
         if deadline is not None and ends[j] > deadline:
             continue
@@ -238,6 +238,66 @@ def add_day_labels(fig, x_start, x_end, label):
         if b > a:
             fig.add_annotation(x=a + (b - a) / 2, y=1, xref="x", yref="paper", yshift=6, text=f"<b>{label(date)}</b>",
                                showarrow=False, xanchor="center", yanchor="bottom")
+
+
+def to_hourly(d: pd.DataFrame) -> pd.DataFrame:
+    """Hourly prices as the plain average of the four quarter-hour prices. The tariffs are constant
+    within an hour and VAT is a fixed factor, so averaging the total price equals taking the
+    average spot price and adding the tariffs."""
+    hour = d["start"].dt.tz_convert("UTC").dt.floor("60min").dt.tz_convert(TZ)
+    out = (d.assign(hour=hour).groupby("hour", sort=True)
+           .agg(price=("price", "mean"), elec=("elec", "mean"), tariff=("tariff", "mean"), mwh=("mwh", "mean"),
+                band=("band", "first"), live=("live", "all")).reset_index().rename(columns={"hour": "start"}))
+    out["end"] = out["start"] + pd.Timedelta(hours=1)
+    return out
+
+
+def time_span(start, end, hourly: bool) -> str:
+    return f"{start:%H}–{end:%H}" if hourly else f"{start:%H:%M}–{end:%H:%M}"
+
+
+def price_color(v: float, lo: float, hi: float) -> str:
+    """Cell colour: green for cheap, amber in the middle, red for expensive (works on light and dark pages)."""
+    t = 0.5 if hi <= lo else (v - lo) / (hi - lo)
+    cheap, mid, high = (15, 143, 116), (223, 174, 47), (201, 74, 48)
+    a, b, u = (cheap, mid, t * 2) if t < 0.5 else (mid, high, (t - 0.5) * 2)
+    r, g, bl = (round(a[i] + (b[i] - a[i]) * u) for i in range(3))
+    return f"background-color: rgba({r},{g},{bl},0.35)"
+
+
+def price_table(d: pd.DataFrame, slot, now, win=None, total=True, extra=None):
+    """Table in the style of stromligning.dk: one row per hour (or quarter), coloured by price."""
+    d = d.reset_index(drop=True)
+    hourly = slot >= pd.Timedelta(hours=1)
+    rows = []
+    for r in d.itertuples():
+        mark = []
+        if r.start <= now < r.end:
+            mark.append("now")
+        if win is not None and r.start >= win["start"] and r.end <= win["end"]:
+            mark.append("★ cheapest")
+        row = {"Time": time_span(r.start, r.end, hourly), "kr/kWh": kr(r.price)}
+        if total:
+            row["Electricity"] = kr(r.elec)
+            row["Transport and taxes"] = kr(r.tariff)
+            row["Tariff"] = BAND_NAMES[int(r.band)]
+        if extra:
+            for name, values in extra.items():
+                row[name] = values[r.Index]
+        row[" "] = " · ".join(mark)
+        rows.append(row)
+    df = pd.DataFrame(rows)
+    css = pd.DataFrame("", index=df.index, columns=df.columns)
+    lo, hi = d["price"].min(), d["price"].max()
+    for i, p in enumerate(d["price"]):
+        css.loc[i, "kr/kWh"] = price_color(p, lo, hi)
+    for i in df.index[df[" "].str.contains("now")]:
+        css.iloc[i, :] = css.iloc[i, :] + "font-weight: 700;"
+    return df.style.apply(lambda _: css, axis=None)
+
+
+def show_table(styled, n_rows: int):
+    st.dataframe(styled, hide_index=True, width="stretch", height=min(38 * (n_rows + 1) + 3, 720))
 
 
 # ----------------------------------------------------------------------------
@@ -419,31 +479,43 @@ def week_view(area, settings, live_mode, total, hours):
     st.markdown(f"**Cheapest {hours}-hour window each day**")
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
-    # --- hourly chart with uncertainty band
-    x = d["start"].dt.tz_localize(None) + pd.Timedelta(minutes=30)
-    op = np.array([opacity[c] for c in d["conf"]])
-    tips = [f"{r.start:%a %H:%M} – {kr(r.price)} kr/kWh ({r.conf}; likely {kr(r.lo_total)}–{kr(r.hi_total)})" for r in d.itertuples()]
-    fig = go.Figure()
-    fig.add_scatter(x=x, y=d["lo_total"], mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip")
-    fig.add_scatter(x=x, y=d["hi_total"], mode="lines", line=dict(width=0), fill="tonexty",
-                    fillcolor="rgba(20,115,230,0.15)", name="Likely range (80%)", hoverinfo="skip")
-    bw = 3600 * 1000 * 0.9
-    if total:
-        fig.add_bar(x=x, y=d["tariff"], base=0, width=bw, name="Transport and taxes",
-                    marker=dict(color=DARK, opacity=op), hovertext=tips, hoverinfo="text")
-    fig.add_bar(x=x, y=d["elec"], base=d["tariff"], width=bw, name="Electricity",
-                marker=dict(color=BLUE, opacity=op), hovertext=tips, hoverinfo="text")
-    if best:
-        fig.add_vrect(x0=best["start"].tz_localize(None), x1=best["end"].tz_localize(None),
-                      fillcolor=DARK, opacity=0.10, line_width=0, layer="below")
-    add_day_labels(fig, x.iloc[0] - pd.Timedelta(minutes=30), x.iloc[-1] + pd.Timedelta(minutes=30),
-                   lambda day: f"{pd.Timestamp(day):%a %d %b}")
-    fig.update_layout(barmode="overlay", height=420, margin=dict(l=10, r=10, t=56, b=10),
-                      plot_bgcolor="white", paper_bgcolor="white", font=dict(color=DARK),
-                      legend=dict(orientation="h", yanchor="top", y=-0.12, x=0),
-                      yaxis=dict(title="kr/kWh", gridcolor="#e3e8e6", zerolinecolor="#9aa5a1"),
-                      xaxis=dict(tickformat="%H", dtick=6 * 3600 * 1000, gridcolor="#eef1f0"), hovermode="closest")
-    st.plotly_chart(fig, width="stretch")
+    # --- hourly prices: chart or table
+    show = st.radio("Show hourly prices as", ["Chart", "Table"], horizontal=True, key="week_display")
+    if show == "Table":
+        labels = [f"{x:%a %d %b}" for x in sorted(d["day"].unique())]
+        pick = st.selectbox("Day", labels)
+        dd = d[d["day"].dt.strftime("%a %d %b") == pick].reset_index(drop=True)
+        extra = {"Likely range": [f"{kr(a)} – {kr(b)}" for a, b in zip(dd["lo_total"], dd["hi_total"])],
+                 "Certainty": list(dd["conf"])}
+        win = find_window_hourly(dd, hours, now)
+        show_table(price_table(dd, pd.Timedelta(hours=1), now, {"start": win["start"], "end": win["end"]} if win else None,
+                               total, extra), len(dd))
+        st.caption("Colours compare the hours within the chosen day. Forecast days are estimates; 'likely range' is where about 80% of outcomes fell in testing.")
+    else:
+        x = d["start"].dt.tz_localize(None) + pd.Timedelta(minutes=30)
+        op = np.array([opacity[c] for c in d["conf"]])
+        tips = [f"{r.start:%a %H:%M} – {kr(r.price)} kr/kWh ({r.conf}; likely {kr(r.lo_total)}–{kr(r.hi_total)})" for r in d.itertuples()]
+        fig = go.Figure()
+        fig.add_scatter(x=x, y=d["lo_total"], mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip")
+        fig.add_scatter(x=x, y=d["hi_total"], mode="lines", line=dict(width=0), fill="tonexty",
+                        fillcolor="rgba(20,115,230,0.15)", name="Likely range (80%)", hoverinfo="skip")
+        bw = 3600 * 1000 * 0.9
+        if total:
+            fig.add_bar(x=x, y=d["tariff"], base=0, width=bw, name="Transport and taxes",
+                        marker=dict(color=DARK, opacity=op), hovertext=tips, hoverinfo="text")
+        fig.add_bar(x=x, y=d["elec"], base=d["tariff"], width=bw, name="Electricity",
+                    marker=dict(color=BLUE, opacity=op), hovertext=tips, hoverinfo="text")
+        if best:
+            fig.add_vrect(x0=best["start"].tz_localize(None), x1=best["end"].tz_localize(None),
+                          fillcolor=DARK, opacity=0.10, line_width=0, layer="below")
+        add_day_labels(fig, x.iloc[0] - pd.Timedelta(minutes=30), x.iloc[-1] + pd.Timedelta(minutes=30),
+                       lambda day: f"{pd.Timestamp(day):%a %d %b}")
+        fig.update_layout(barmode="overlay", height=420, margin=dict(l=10, r=10, t=56, b=10),
+                          plot_bgcolor="white", paper_bgcolor="white", font=dict(color=DARK),
+                          legend=dict(orientation="h", yanchor="top", y=-0.12, x=0),
+                          yaxis=dict(title="kr/kWh", gridcolor="#e3e8e6", zerolinecolor="#9aa5a1"),
+                          xaxis=dict(tickformat="%H", dtick=6 * 3600 * 1000, gridcolor="#eef1f0"), hovermode="closest")
+        st.plotly_chart(fig, width="stretch")
     if tariff_err and live_mode and total:
         st.caption(f"Could not refresh live tariffs ({tariff_err}). Using the last known or your own values.")
     with st.expander("How reliable is this?"):
@@ -480,7 +552,7 @@ def explain_view():
 """
     )
     st.markdown("##### The same story three ways")
-    t5, tme, tcs = st.tabs(["Like I'm 5", "Mechanical engineer", "Computer scientist"])
+    t5, ths, tme, tcs = st.tabs(["Like I'm 5", "High schooler", "Mechanical engineer", "Computer scientist"])
     with t5:
         st.write(
             "Think of electricity like ice cream on a beach. When lots of it is made, it's cheap, and when there's "
@@ -492,6 +564,23 @@ def explain_view():
             "the price for every hour of the next days. Tomorrow's guess is pretty good. A guess for next week is like the "
             "weather forecast for next week: a helpful hint, not a promise. That is why the later days are faded and "
             "have a grey band showing where the price will probably end up."
+        )
+    with ths:
+        st.write(
+            "The price of electricity follows supply and demand, just like in economics class. On a windy day the wind "
+            "turbines produce a lot of electricity at almost no cost, so supply is high and the price falls. On a calm, "
+            "cold winter evening, when everyone gets home and turns on the lights and the oven, demand is high and "
+            "supply is tight, so the price rises. DK1 is also connected to Germany, the Netherlands, Norway and Sweden, "
+            "so the weather there matters too. To turn this into a forecast we used machine learning: instead of writing "
+            f"the rules ourselves, we gave a computer {n_rows} past examples. Each one had the weather forecast that was "
+            "available a few days before, the hour and weekday, the recent price level, and the price that actually "
+            "followed. The computer built hundreds of small decision trees, which are like chains of yes/no questions such "
+            "as 'is it windy in Germany?' and 'is it evening?', and combined their answers into one estimate. To test it "
+            "honestly we pretended to be in the past: for each period, the model only got to see data from before it, and "
+            "we then compared its guesses with what really happened. Two days ahead it is off by about 19 øre per kWh on "
+            "average, and a week ahead by about 26 øre. It is good at telling which day will be cheap, and less good at "
+            "single hours, so the grey band shows how far off it might be. It also knows nothing about gas prices or "
+            "power plant breakdowns, which can shift prices in ways the weather cannot explain."
         )
     with tme:
         st.write(
@@ -635,7 +724,15 @@ if by is not None:
     if deadline <= now:
         deadline += pd.Timedelta(days=1)
 
-w = find_window(d, hours, now, deadline)
+tc1, tc2 = st.columns(2)
+resolution = tc1.radio("Resolution", ["15 minutes", "1 hour"], horizontal=True, key="resolution",
+                       help="The market sets a price for every quarter of an hour. An hour is the plain average of its four quarters.")
+display = tc2.radio("Show as", ["Chart", "Table"], horizontal=True, key="display")
+slot = SLOT if resolution == "15 minutes" else pd.Timedelta(hours=1)
+if resolution == "1 hour":
+    d = to_hourly(d)
+
+w = find_window(d, hours, now, deadline, slot)
 by_txt = f" before {by:%H:%M}" if by is not None else ""
 
 with st.container(border=True):
@@ -653,16 +750,27 @@ with st.container(border=True):
         st.markdown(f"##### No {hours}-hour window found{by_txt}")
         st.caption("Try fewer hours or a later finish time. Tomorrow's prices arrive around 13:00.")
 
+hourly = slot >= pd.Timedelta(hours=1)
 cur = d[(d["start"] <= now) & (now < d["end"])]
-c1, c2, c3 = st.columns(3)
+today_rows, tom_rows = d[d["start"].dt.date == today], d[d["start"].dt.date == tomorrow]
+cols = st.columns(5)
 if len(cur):
-    label = f"Right now, per kWh ({BAND_NAMES[int(cur.iloc[0]['band'])]} tariff)" if total else "Right now, per kWh"
-    c1.metric(label, f"{kr(cur.iloc[0]['price'])} kr")
+    label = f"Right now ({BAND_NAMES[int(cur.iloc[0]['band'])]} tariff)" if total else "Right now"
+    cols[0].metric(label, f"{kr(cur.iloc[0]['price'])} kr")
+    cols[0].caption(f"{time_span(cur.iloc[0]['start'], cur.iloc[0]['end'], hourly)}")
 else:
-    c1.metric("Right now, per kWh", "–")
-for col, date, name in ((c2, today, "Today, average"), (c3, tomorrow, "Tomorrow, average")):
-    sel = d[d["start"].dt.date == date]
-    col.metric(name, f"{kr(sel['price'].mean())} kr" if len(sel) else ("After 13:00" if date == tomorrow else "–"))
+    cols[0].metric("Right now", "–")
+if len(today_rows):
+    lo_r, hi_r = today_rows.loc[today_rows["price"].idxmin()], today_rows.loc[today_rows["price"].idxmax()]
+    cols[1].metric("Lowest today", f"{kr(lo_r['price'])} kr")
+    cols[1].caption(time_span(lo_r["start"], lo_r["end"], hourly))
+    cols[2].metric("Highest today", f"{kr(hi_r['price'])} kr")
+    cols[2].caption(time_span(hi_r["start"], hi_r["end"], hourly))
+    cols[3].metric("Average today", f"{kr(today_rows['price'].mean())} kr")
+else:
+    for c, n in zip(cols[1:4], ("Lowest today", "Highest today", "Average today")):
+        c.metric(n, "–")
+cols[4].metric("Average tomorrow", f"{kr(tom_rows['price'].mean())} kr" if len(tom_rows) else "After 13:00")
 
 if total:
     lr = live_rates(recs, today) if (recs and live_mode) else None
@@ -682,47 +790,56 @@ if total:
 # ----------------------------------------------------------------------------
 # Chart: dark = transport and taxes, blue = electricity (like AURA)
 # ----------------------------------------------------------------------------
-local = d["start"].dt.tz_localize(None)  # wall-clock time for the axis
-x = local + SLOT / 2  # centre each bar in its quarter hour
-opacity = np.where(d["end"] <= now, 0.4, 1.0)
-tips = [
-    f"{r.start:%a %H:%M} – {kr(r.price)} kr/kWh"
-    + (f"<br>electricity {kr(r.elec)} · transport and taxes {kr(r.tariff)} ({BAND_NAMES[r.band]} tariff)" if total else "")
-    for r in d.itertuples()
-]
-bar_w = SLOT.total_seconds() * 1000 * 0.9
+if display == "Table":
+    days = [x for x in (today, tomorrow) if (d["start"].dt.date == x).any()]
+    pick = days[0] if len(days) == 1 else days[["Today", "Tomorrow"].index(
+        st.radio("Day", ["Today", "Tomorrow"][:len(days)], horizontal=True, key="table_day"))]
+    dd = d[d["start"].dt.date == pick]
+    show_table(price_table(dd, slot, now, w, total), len(dd))
+    st.caption("Colours: green = cheap, red = expensive, compared within the day. ★ marks the suggested charging window. "
+               "All prices are per kWh including VAT, add-on, transport and taxes (if switched on).")
+else:
+    local = d["start"].dt.tz_localize(None)  # wall-clock time for the axis
+    x = local + slot / 2  # centre each bar in its time slot
+    opacity = np.where(d["end"] <= now, 0.4, 1.0)
+    tips = [
+        f"{r.start:%a %H:%M} – {kr(r.price)} kr/kWh"
+        + (f"<br>electricity {kr(r.elec)} · transport and taxes {kr(r.tariff)} ({BAND_NAMES[r.band]} tariff)" if total else "")
+        for r in d.itertuples()
+    ]
+    bar_w = slot.total_seconds() * 1000 * 0.9
 
-fig = go.Figure()
-if total:
-    fig.add_bar(x=x, y=d["tariff"], base=0, width=bar_w, name="Transport and taxes",
-                marker=dict(color=DARK, opacity=opacity), hovertext=tips, hoverinfo="text")
-fig.add_bar(x=x, y=d["elec"], base=d["tariff"], width=bar_w,
-            name="Electricity (spot with VAT + add-on)",
-            marker=dict(color=BLUE, opacity=opacity), hovertext=tips, hoverinfo="text")
-fig.update_layout(barmode="overlay")
+    fig = go.Figure()
+    if total:
+        fig.add_bar(x=x, y=d["tariff"], base=0, width=bar_w, name="Transport and taxes",
+                    marker=dict(color=DARK, opacity=opacity), hovertext=tips, hoverinfo="text")
+    fig.add_bar(x=x, y=d["elec"], base=d["tariff"], width=bar_w,
+                name="Electricity (spot with VAT + add-on)",
+                marker=dict(color=BLUE, opacity=opacity), hovertext=tips, hoverinfo="text")
+    fig.update_layout(barmode="overlay")
 
-if w:
-    fig.add_vrect(x0=w["start"].tz_localize(None), x1=w["end"].tz_localize(None),
-                  fillcolor=DARK, opacity=0.10, line_width=0, layer="below")
-fig.add_shape(type="line", x0=now.tz_localize(None), x1=now.tz_localize(None), xref="x",
-              y0=0, y1=1, yref="paper", line=dict(color=DARK, width=1.5, dash="dot"))
+    if w:
+        fig.add_vrect(x0=w["start"].tz_localize(None), x1=w["end"].tz_localize(None),
+                      fillcolor=DARK, opacity=0.10, line_width=0, layer="below")
+    fig.add_shape(type="line", x0=now.tz_localize(None), x1=now.tz_localize(None), xref="x",
+                  y0=0, y1=1, yref="paper", line=dict(color=DARK, width=1.5, dash="dot"))
 
-add_day_labels(fig, local.iloc[0], local.iloc[-1] + SLOT, lambda date: day_label(date).capitalize())
+    add_day_labels(fig, local.iloc[0], local.iloc[-1] + slot, lambda date: day_label(date).capitalize())
 
-fig.update_layout(
-    height=420,
-    margin=dict(l=10, r=10, t=56, b=10),
-    legend=dict(orientation="h", yanchor="top", y=-0.12, x=0),
-    yaxis=dict(title="kr/kWh", gridcolor="#e3e8e6", zerolinecolor="#9aa5a1"),
-    xaxis=dict(tickformat="%H:%M", dtick=3 * 3600 * 1000, gridcolor="#eef1f0"),
-    plot_bgcolor="white",
-    paper_bgcolor="white",
-    font=dict(color=DARK),
+    fig.update_layout(
+        height=420,
+        margin=dict(l=10, r=10, t=56, b=10),
+        legend=dict(orientation="h", yanchor="top", y=-0.12, x=0),
+        yaxis=dict(title="kr/kWh", gridcolor="#e3e8e6", zerolinecolor="#9aa5a1"),
+        xaxis=dict(tickformat="%H:%M", dtick=3 * 3600 * 1000, gridcolor="#eef1f0"),
+        plot_bgcolor="white",
+        paper_bgcolor="white",
+        font=dict(color=DARK),
     
-    hovermode="closest",
-)
-st.plotly_chart(fig, width="stretch")
-st.caption("The shaded band is the suggested charging window. Faded bars are in the past.")
+        hovermode="closest",
+    )
+    st.plotly_chart(fig, width="stretch")
+    st.caption("The shaded band is the suggested charging window. Faded bars are in the past.")
 
 st.caption(
     "Data: Energinet, Energi Data Service (CC BY 4.0), with elprisenligenu.dk as backup. "
