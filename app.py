@@ -621,6 +621,155 @@ def explain_view():
     st.caption("Accuracy figures come from the backtest in `forecast/backtest.py`. The model is retrained from time to time.")
 
 
+def style_fig(fig, height=360, **kw):
+    fig.update_layout(height=height, margin=dict(l=10, r=10, t=30, b=10), plot_bgcolor="white", paper_bgcolor="white",
+                      font=dict(color=DARK), **kw)
+    return fig
+
+
+def stats_view():
+    path = HERE / "forecast" / "stats.json"
+    if not path.exists():
+        st.info("No statistics file found. Run `make_stats.py` and add `forecast/stats.json` to the repository.")
+        return
+    S = json.loads(path.read_text())
+    meta, days, months = S["meta"], S["days"], S["months"]
+    st.subheader("Danish electricity prices in numbers")
+    st.caption(
+        f"DK1 spot prices from {meta['from']} to {meta['to']} ({meta['hours']:,} hours, average {meta['mean']:.0f} øre/kWh "
+        "before VAT, tariffs and taxes). Patterns are shown relative to the surrounding week, day or month, so that "
+        "expensive years like 2022 do not drown them."
+    )
+    st.markdown("##### Did you know?")
+    for h in S["headlines"]:
+        st.markdown(f"- {h}")
+
+    t1, t2, t3, t4, t5, t6 = st.tabs(["Week and day", "Months and years", "The moon", "Holidays and records",
+                                      "Negative prices", "Weather"])
+    hours = [f"{h:02d}" for h in range(24)]
+    with t1:
+        st.markdown("**When in the week is it cheap?** Each cell is how much cheaper (green) or more expensive (red) "
+                    "that hour is than the average hour of the same week.")
+        fig = go.Figure(go.Heatmap(z=S["weekly_heat"], x=hours, y=days, colorscale="RdYlGn_r", zmid=0,
+                                   colorbar=dict(title="%"),
+                                   hovertemplate="%{y} %{x}:00<br>%{z:+.0f}% vs the week<extra></extra>"))
+        fig.update_yaxes(autorange="reversed")
+        st.plotly_chart(style_fig(fig, 340), width="stretch")
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Hour of the day, by season** (% vs the day's average)")
+            fig = go.Figure()
+            for season, vals in S["season_hours"].items():
+                fig.add_scatter(x=hours, y=vals, mode="lines", name=season)
+            fig.add_hline(y=0, line_color="#9aa5a1", line_width=1)
+            st.plotly_chart(style_fig(fig, 320, legend=dict(orientation="h", y=-0.15)), width="stretch")
+        with c2:
+            st.markdown("**Weekday** (% vs the week's average, with 95% range)")
+            wd = S["weekday"]
+            fig = go.Figure(go.Bar(x=days, y=wd["mean"], marker_color=BLUE,
+                                   error_y=dict(type="data", array=[1.96 * v for v in wd["sem"]])))
+            fig.add_hline(y=0, line_color="#9aa5a1", line_width=1)
+            st.plotly_chart(style_fig(fig, 320), width="stretch")
+    with t2:
+        st.markdown("**Average spot price per month (øre/kWh)**")
+        mt = S["month_table"]
+        fig = go.Figure(go.Heatmap(z=mt["values"], x=[m[:3] for m in months], y=[str(y) for y in mt["years"]],
+                                   colorscale="YlOrRd", texttemplate="%{z:.0f}",
+                                   hovertemplate="%{y} %{x}: %{z:.0f} øre/kWh<extra></extra>", colorbar=dict(title="øre")))
+        fig.update_yaxes(autorange="reversed")
+        st.plotly_chart(style_fig(fig, 300), width="stretch")
+        mr = S["month_rel"]
+        st.markdown(f"**Which months are cheap?** Each month vs the average of its year (%), mean of {mr['years']} full years; "
+                    "the line shows the best and worst year.")
+        up = [b - a for a, b in zip(mr["mean"], mr["max"])]
+        dn = [a - b for a, b in zip(mr["mean"], mr["min"])]
+        fig = go.Figure(go.Bar(x=[m[:3] for m in months], y=mr["mean"], marker_color=BLUE,
+                               error_y=dict(type="data", array=up, arrayminus=dn)))
+        fig.add_hline(y=0, line_color="#9aa5a1", line_width=1)
+        st.plotly_chart(style_fig(fig, 320), width="stretch")
+        st.caption("With only a few years of data, a 'cheap month' is as much about that year's weather and gas price as about the calendar.")
+    with t3:
+        st.markdown("**Does the moon move the price?** Price of each day vs the surrounding 29 days, by moon phase. "
+                    "Bars show the average over all lunar cycles in the data, whiskers the 95% range.")
+        mo = S["moon"]
+        fig = go.Figure(go.Bar(
+            x=[m["phase"] for m in mo], y=[m["mean"] for m in mo],
+            marker_color=[DARK if m["phase"] == "Full moon" else BLUE for m in mo],
+            error_y=dict(type="data", array=[m["ci"] for m in mo])))
+        fig.add_hline(y=0, line_color="#9aa5a1", line_width=1)
+        fig.update_yaxes(title="% vs surrounding month")
+        st.plotly_chart(style_fig(fig, 340), width="stretch")
+        sig = [m["phase"] for m in mo if abs(m["mean"]) > m["ci"]]
+        st.markdown(
+            f"{mo[0]['cycles']} lunar cycles. "
+            + (f"Only {', '.join(sig)} stand out from zero. " if sig else "Every bar's range includes zero. ")
+            + "With eight phases tested, one will look 'significant' by pure chance about a third of the time, and the moon "
+              "has no known way to change what wind turbines and power plants do. Weather drives prices, and the moon does not drive weather. "
+              "Conclusion: save the full-moon charging plans for the werewolves."
+        )
+    with t4:
+        st.markdown("**Public holidays** vs the other weekdays of the same week (% in the daily average price; only holidays falling on a weekday).")
+        hol = S["holidays"]
+        if hol:
+            fig = go.Figure(go.Bar(y=[h["name"] for h in hol], x=[h["effect"] for h in hol], orientation="h",
+                                   marker_color=BLUE, hovertext=[f"{h['name']}: {h['effect']:+.0f}% ({h['years']} times)" for h in hol],
+                                   hoverinfo="text"))
+            fig.add_vline(x=0, line_color="#9aa5a1", line_width=1)
+            st.plotly_chart(style_fig(fig, max(260, 26 * len(hol) + 60)), width="stretch")
+        rec = S["records"]
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Cheapest hours ever** (øre/kWh)")
+            st.dataframe(pd.DataFrame(rec["cheapest_hours"]).rename(columns={"when": "When", "price": "Price"}),
+                         hide_index=True, width="stretch")
+        with c2:
+            st.markdown("**Most expensive hours ever** (øre/kWh)")
+            st.dataframe(pd.DataFrame(rec["dearest_hours"]).rename(columns={"when": "When", "price": "Price"}),
+                         hide_index=True, width="stretch")
+        st.markdown(f"- Cheapest day: **{rec['cheapest_day']['when']}**, {rec['cheapest_day']['price']:.0f} øre/kWh on average\n"
+                    f"- Most expensive day: **{rec['dearest_day']['when']}**, {rec['dearest_day']['price']:.0f} øre/kWh on average")
+        st.markdown("**Biggest price swings within one day**")
+        st.dataframe(pd.DataFrame(rec["biggest_swings"]).rename(columns={"when": "Day", "min": "Lowest hour", "max": "Highest hour"}),
+                     hide_index=True, width="stretch")
+        if rec.get("negative_streak"):
+            ns = rec["negative_streak"]
+            st.markdown(f"**Longest stretch of negative prices:** {ns['hours']} hours in a row, {ns['from']} to {ns['to']}.")
+    with t5:
+        ny = S["negative_years"]
+        st.markdown("**Hours with a negative price, per year**")
+        fig = go.Figure(go.Bar(x=[str(y["year"]) for y in ny], y=[y["hours"] for y in ny], marker_color=BLUE,
+                               hovertext=[f"{y['year']}: {y['hours']} hours ({y['share']}% of the year)" for y in ny], hoverinfo="text"))
+        st.plotly_chart(style_fig(fig, 280), width="stretch")
+        st.markdown("**When do they happen?** Share of hours with a negative price, by month and hour of the day (%).")
+        fig = go.Figure(go.Heatmap(z=S["negative_heat"], x=hours, y=[m[:3] for m in months], colorscale="Blues",
+                                   colorbar=dict(title="%"), hovertemplate="%{y} %{x}:00: %{z:.0f}% of hours<extra></extra>"))
+        fig.update_yaxes(autorange="reversed")
+        st.plotly_chart(style_fig(fig, 340), width="stretch")
+        st.caption("A negative price means producers pay to deliver power, typically when it is very windy or sunny and demand is low. "
+                   "Your own bill follows the spot price, but tariffs and taxes keep the all-in price positive.")
+    with t6:
+        wx = S.get("weather")
+        if not wx:
+            st.info("No weather data was available when the statistics were made.")
+        else:
+            st.markdown("**Price vs weather.** Average DK1 price relative to its own 30-day average (%), by forecast weather.")
+            panels = [("wind_dk", "Wind in Denmark (m/s at 80 m)"), ("wind_de", "Wind in northern Germany (m/s at 80 m)"),
+                      ("temp_dk", "Temperature in Denmark (°C)")]
+            cols = st.columns(len(panels))
+            for col, (key, title) in zip(cols, panels):
+                rows = wx.get(key)
+                if not rows:
+                    continue
+                with col:
+                    st.markdown(f"**{title}**")
+                    fig = go.Figure(go.Bar(x=[r["label"] for r in rows], y=[r["mean"] for r in rows], marker_color=BLUE,
+                                           hovertext=[f"{r['label']}: {r['mean']:+.0f}% ({r['n']} hours)" for r in rows], hoverinfo="text"))
+                    fig.add_hline(y=0, line_color="#9aa5a1", line_width=1)
+                    st.plotly_chart(style_fig(fig, 300), width="stretch")
+            st.caption("This is the same relationship the forecast model uses. It shows association, not proof of cause: windy periods are also often mild and wet.")
+    st.caption("Statistics are calculated from the same price history the forecast was trained on, and refreshed when the data is.")
+
+
 def find_window_hourly(d: pd.DataFrame, hours: int, now: pd.Timestamp):
     """Cheapest run of `hours` consecutive hours (data is hourly here), starting from now."""
     n = hours
@@ -688,8 +837,11 @@ settings = {"addon": addon, "total": total, "winter": winter, "summer": summer, 
 # Main page
 # ----------------------------------------------------------------------------
 st.title("⚡ Electricity price for charging")
-view = st.radio("View", ["Today and tomorrow", "Week ahead (estimate)", "How the forecast works"], horizontal=True,
-                label_visibility="collapsed")
+view = st.radio("View", ["Today and tomorrow", "Week ahead (estimate)", "Statistics", "How the forecast works"],
+                horizontal=True, label_visibility="collapsed")
+if view.startswith("Stat"):
+    stats_view()
+    st.stop()
 if view.startswith("How"):
     explain_view()
     st.stop()
