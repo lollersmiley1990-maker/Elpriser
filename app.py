@@ -632,7 +632,12 @@ def stats_view():
     if not path.exists():
         st.info("No statistics file found. Run `make_stats.py` and add `forecast/stats.json` to the repository.")
         return
-    S = json.loads(path.read_text())
+    raw = path.read_bytes()
+    try:                                       # normally UTF-8; files written on Windows by older versions may be cp1252
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252")
+    S = json.loads(text)
     meta, days, months = S["meta"], S["days"], S["months"]
     st.subheader("Danish electricity prices in numbers")
     st.caption(
