@@ -300,6 +300,49 @@ def show_table(styled, n_rows: int):
     st.dataframe(styled, hide_index=True, width="stretch", height=min(38 * (n_rows + 1) + 3, 720))
 
 
+TILE_CSS = (
+    ".tg{display:grid;grid-template-columns:repeat(4,1fr);grid-template-rows:repeat(var(--r),auto);"
+    "grid-auto-flow:column;gap:3px;margin-bottom:1.2rem}"
+    ".tg div{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:11px 14px;color:#14211d;"
+    "font-size:1.02rem;border-left:5px solid transparent;border-radius:2px}"
+    ".tg div.now{border-left-color:#0b4ea2}.tg span{white-space:nowrap}"
+    "@media (max-width:760px){.tg{grid-template-columns:repeat(2,1fr);grid-template-rows:repeat(var(--r2),auto)}}"
+)
+
+
+def tile_color(t: float) -> str:
+    """Green (cheap) through grey-olive to red (expensive)."""
+    t = min(max(t, 0.0), 1.0)
+    cheap, mid, high = (26, 198, 91), (128, 130, 104), (181, 98, 82)
+    a, b, u = (cheap, mid, t * 2) if t < 0.5 else (mid, high, (t - 0.5) * 2)
+    return "rgb(%d,%d,%d)" % tuple(round(a[i] + (b[i] - a[i]) * u) for i in range(3))
+
+
+def show_tiles(d: pd.DataFrame, slot, now, win=None, breakdown=False):
+    """One block per day: a grid of coloured tiles with the hour and the total price (like stromligning.dk)."""
+    d = d.reset_index(drop=True)
+    hourly = slot >= pd.Timedelta(hours=1)
+    lo, hi = d["price"].min(), d["price"].max()
+    approx = d["approx"].to_numpy() if "approx" in d.columns else np.zeros(len(d), dtype=bool)
+    day_of = d["start"].dt.date
+    for day in sorted(day_of.unique()):
+        cells = []
+        for i in d.index[day_of == day]:
+            r = d.loc[i]
+            t = 0.5 if hi <= lo else (r["price"] - lo) / (hi - lo)
+            label = f"{r['start']:%H}" if hourly else f"{r['start']:%H:%M}"
+            now_cls = "now" if r["start"] <= now < r["end"] else ""
+            star = "★ " if (win is not None and r["start"] >= win["start"] and r["end"] <= win["end"]) else ""
+            tip = time_span(r["start"], r["end"], hourly)
+            if breakdown:
+                tip += f": electricity {kr(r['elec'])} + transport and taxes {kr(r['tariff'])}"
+            cells.append(f'<div class="{now_cls}" style="background:{tile_color(t)}" title="{tip}">'
+                         f'<b>{star}{label}</b><span>{"~" if approx[i] else ""}{kr(r["price"])} kr</span></div>')
+        st.markdown(f"**{day:%A %d %B}**")
+        st.markdown(f'<style>{TILE_CSS}</style><div class="tg" style="--r:{-(-len(cells) // 4)};--r2:{-(-len(cells) // 2)}">'
+                    + "".join(cells) + "</div>", unsafe_allow_html=True)
+
+
 # ----------------------------------------------------------------------------
 # Week ahead (estimate)
 # ----------------------------------------------------------------------------
@@ -376,7 +419,7 @@ def conf_label(kind: str, lead: int) -> str:
     return "known" if kind == "known" else "good" if lead <= 3 else "fair" if lead == 4 else "rough"
 
 
-def week_view(area, settings, live_mode, total, hours):
+def week_view(area, settings, live_mode, total, hours, show_breakdown=False):
     if fcore is None:
         st.error(f"The forecast code could not be loaded: {_fcore_error}")
         return
@@ -480,8 +523,13 @@ def week_view(area, settings, live_mode, total, hours):
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
     # --- hourly prices: chart or table
-    show = st.radio("Show hourly prices as", ["Chart", "Table"], horizontal=True, key="week_display")
-    if show == "Table":
+    show = st.radio("Show hourly prices as", ["Chart", "Table", "Tiles"], horizontal=True, key="week_display")
+    if show == "Tiles":
+        d["approx"] = d["kind"] == "estimate"
+        show_tiles(d, pd.Timedelta(hours=1), now, {"start": best["start"], "end": best["end"]} if best else None,
+                   total and show_breakdown)
+        st.caption("~ marks an estimate. Colours compare all the days shown. ★ is the cheapest window of the week.")
+    elif show == "Table":
         labels = [f"{x:%a %d %b}" for x in sorted(d["day"].unique())]
         pick = st.selectbox("Day", labels)
         dd = d[d["day"].dt.strftime("%a %d %b") == pick].reset_index(drop=True)
@@ -489,7 +537,7 @@ def week_view(area, settings, live_mode, total, hours):
                  "Certainty": list(dd["conf"])}
         win = find_window_hourly(dd, hours, now)
         show_table(price_table(dd, pd.Timedelta(hours=1), now, {"start": win["start"], "end": win["end"]} if win else None,
-                               total, extra), len(dd))
+                               total and show_breakdown, extra), len(dd))
         st.caption("Colours compare the hours within the chosen day. Forecast days are estimates; 'likely range' is where about 80% of outcomes fell in testing.")
     else:
         x = d["start"].dt.tz_localize(None) + pd.Timedelta(minutes=30)
@@ -693,6 +741,17 @@ def stats_view():
         fig.add_hline(y=0, line_color="#9aa5a1", line_width=1)
         st.plotly_chart(style_fig(fig, 320), width="stretch")
         st.caption("With only a few years of data, a 'cheap month' is as much about that year's weather and gas price as about the calendar.")
+        tr = S.get("trends")
+        if tr and len(tr["years"]) >= 2:
+            c1, c2 = st.columns(2)
+            with c1:
+                st.markdown("**The solar duck:** how much dearer the evening (19–21) is than the midday (12–14) in May–August, per year (% of the day's average)")
+                fig = go.Figure(go.Bar(x=[str(y) for y in tr["years"]], y=tr["duck"], marker_color=BLUE))
+                st.plotly_chart(style_fig(fig, 280), width="stretch")
+            with c2:
+                st.markdown("**The roller coaster:** average gap between the dearest and cheapest hour of a day, per year (% of the day's average)")
+                fig = go.Figure(go.Bar(x=[str(y) for y in tr["years"]], y=tr["swing"], marker_color=BLUE))
+                st.plotly_chart(style_fig(fig, 280), width="stretch")
     with t3:
         st.markdown("**Does the moon move the price?** Price of each day vs the surrounding 29 days, by moon phase. "
                     "Bars show the average over all lunar cycles in the data, whiskers the 95% range.")
@@ -739,6 +798,46 @@ def stats_view():
         if rec.get("negative_streak"):
             ns = rec["negative_streak"]
             st.markdown(f"**Longest stretch of negative prices:** {ns['hours']} hours in a row, {ns['from']} to {ns['to']}.")
+        bf = S.get("black_friday")
+        if bf:
+            st.markdown("---")
+            st.markdown("**After Black Friday: is everyone using their new appliances?** Average price in the 7 days after Black Friday vs the 7 days before, "
+                        "per year. The shaded band is what a normal autumn week does (the middle 80% of all other autumn weeks).")
+            p = bf["placebo"]
+            fig = go.Figure(go.Bar(x=[str(y["year"]) for y in bf["years"]], y=[y["change"] for y in bf["years"]], marker_color=BLUE))
+            fig.add_hrect(y0=p["p10"], y1=p["p90"], fillcolor="rgba(20,115,230,0.12)", line_width=0)
+            fig.add_hline(y=p["median"], line_color="#9aa5a1", line_dash="dot")
+            fig.update_yaxes(title="% change")
+            st.plotly_chart(style_fig(fig, 300), width="stretch")
+            st.caption(f"Average {bf['avg']:+.1f}%. Autumn gets colder and darker every week, so prices usually rise a little: the median autumn week changes {p['median']:+.1f}% "
+                       f"({p['n']} weeks compared). Black Friday week ranks higher than {bf['percentile']:.0f}% of them.")
+        nb = S.get("neighbour_holidays")
+        if nb:
+            st.markdown("---")
+            st.markdown("**Neighbours' public holidays** that Denmark does not share (weekdays only), vs the other weekdays of the same week (%, 95% range)")
+            names = list(nb["countries"])
+            fig = go.Figure(go.Bar(x=names, y=[nb["countries"][n]["mean"] for n in names], marker_color=BLUE,
+                                   error_y=dict(type="data", array=[nb["countries"][n]["ci"] for n in names]),
+                                   hovertext=[f"{n}: {nb['countries'][n]['mean']:+.1f}% ({nb['countries'][n]['n']} days)" for n in names],
+                                   hoverinfo="text"))
+            fig.add_hline(y=0, line_color="#9aa5a1", line_width=1)
+            st.plotly_chart(style_fig(fig, 300), width="stretch")
+            c1, c2 = st.columns(2)
+            with c1:
+                st.markdown("**Biggest drops**")
+                st.dataframe(pd.DataFrame(nb["lowest"]).rename(columns={"country": "Country", "name": "Holiday", "effect": "% vs week", "times": "Times"}),
+                             hide_index=True, width="stretch")
+            with c2:
+                st.markdown("**Biggest rises**")
+                st.dataframe(pd.DataFrame(nb["highest"]).rename(columns={"country": "Country", "name": "Holiday", "effect": "% vs week", "times": "Times"}),
+                             hide_index=True, width="stretch")
+            st.caption("Interconnectors tie DK1 to Germany, Norway, Sweden, the Netherlands and Britain, so their demand matters a little. "
+                       "Single holidays are based on a handful of days, so only the bars with whiskers clear of zero mean much.")
+        f13 = S.get("friday13")
+        if f13:
+            st.markdown("---")
+            st.markdown(f"**Superstition corner: Friday the 13th** is on average **{f13['mean']:+.1f}%** vs the other Fridays of the same month "
+                        f"(95% range ±{f13['ci']:.1f}%, {f13['n']} times).")
     with t5:
         ny = S["negative_years"]
         st.markdown("**Hours with a negative price, per year**")
@@ -772,6 +871,28 @@ def stats_view():
                     fig.add_hline(y=0, line_color="#9aa5a1", line_width=1)
                     st.plotly_chart(style_fig(fig, 300), width="stretch")
             st.caption("This is the same relationship the forecast model uses. It shows association, not proof of cause: windy periods are also often mild and wet.")
+            sm = S.get("storm")
+            if sm:
+                st.markdown("---")
+                st.markdown("**Storms: do turbines shutting down make power expensive?** Modern turbines stop at about 25 m/s. "
+                            "Price vs the strongest wind (120 m) at any of five Danish sites, in % vs the month's average:")
+                fig = go.Figure(go.Bar(x=[r["label"] for r in sm], y=[r["mean"] for r in sm], marker_color=BLUE,
+                                       hovertext=[f"{r['label']} m/s: {r['mean']:+.0f}% ({r['n']} hours)" for r in sm], hoverinfo="text"))
+                fig.add_hline(y=0, line_color="#9aa5a1", line_width=1)
+                st.plotly_chart(style_fig(fig, 300), width="stretch")
+                st.caption("Hours in each group: " + ", ".join(f"{r['label']}: {r['n']}" for r in sm) +
+                           ". Rare groups are noisy. Denmark's turbines are only part of the picture, because Germany and the Netherlands have wind too, and the price follows the whole region.")
+            dk = S.get("dunkelflaute")
+            if dk:
+                st.markdown("---")
+                st.markdown("**Dunkelflaute: calm, cloudy winter days.** November to February days with little wind in Denmark and Germany "
+                            f"(lowest fifth, under {dk['wind_limit']} m/s) and at least 80% cloud.")
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Calm and cloudy days", f"{dk['mean']:+.0f}%", help="vs the surrounding month's average")
+                c1.caption(f"{dk['days']} days in {dk['episodes']} episodes" + (f", ±{dk['ci']:.0f}%" if dk.get("ci") is not None else ""))
+                c2.metric("Other winter days", f"{dk['other']:+.0f}%")
+                c3.markdown("**Dearest such days** (øre/kWh)")
+                c3.dataframe(pd.DataFrame(dk["worst"]).rename(columns={"day": "Day", "price": "Price"}), hide_index=True, width="stretch")
     st.caption("Statistics are calculated from the same price history the forecast was trained on, and refreshed when the data is.")
 
 
@@ -808,6 +929,10 @@ with st.sidebar:
     by = st.time_input("Finished by", value=dtime(7, 0)) if use_deadline else None
     addon = st.number_input("Supplier add-on (øre/kWh, VAT included)", 0.0, 200.0, 10.0, 0.5)
     total = st.checkbox("Include transport and taxes", value=True)
+    show_breakdown = st.checkbox(
+        "Show price breakdown in tables", value=False,
+        help="Adds electricity, transport and taxes columns to the tables and a tooltip to the tiles. "
+             "The total price is always shown.")
     live_mode = st.radio(
         "Transport and tax rates",
         ["Live from Energinet", "My own values"],
@@ -851,7 +976,7 @@ if view.startswith("How"):
     explain_view()
     st.stop()
 if view.startswith("Week"):
-    week_view(area, settings, live_mode, total, hours)
+    week_view(area, settings, live_mode, total, hours, show_breakdown)
     st.stop()
 
 try:
@@ -882,9 +1007,9 @@ if by is not None:
         deadline += pd.Timedelta(days=1)
 
 tc1, tc2 = st.columns(2)
-resolution = tc1.radio("Resolution", ["15 minutes", "1 hour"], horizontal=True, key="resolution",
+resolution = tc1.radio("Resolution", ["15 minutes", "1 hour"], index=1, horizontal=True, key="resolution",
                        help="The market sets a price for every quarter of an hour. An hour is the plain average of its four quarters.")
-display = tc2.radio("Show as", ["Chart", "Table"], horizontal=True, key="display")
+display = tc2.radio("Show as", ["Chart", "Table", "Tiles"], index=2, horizontal=True, key="display")
 slot = SLOT if resolution == "15 minutes" else pd.Timedelta(hours=1)
 if resolution == "1 hour":
     d = to_hourly(d)
@@ -947,12 +1072,15 @@ if total:
 # ----------------------------------------------------------------------------
 # Chart: dark = transport and taxes, blue = electricity (like AURA)
 # ----------------------------------------------------------------------------
-if display == "Table":
+if display == "Tiles":
+    show_tiles(d, slot, now, w, total and show_breakdown)
+    st.caption("Total price per kWh including everything. Green = cheap, red = expensive. ★ marks the suggested charging window and the blue edge marks now.")
+elif display == "Table":
     days = [x for x in (today, tomorrow) if (d["start"].dt.date == x).any()]
     pick = days[0] if len(days) == 1 else days[["Today", "Tomorrow"].index(
         st.radio("Day", ["Today", "Tomorrow"][:len(days)], horizontal=True, key="table_day"))]
     dd = d[d["start"].dt.date == pick]
-    show_table(price_table(dd, slot, now, w, total), len(dd))
+    show_table(price_table(dd, slot, now, w, total and show_breakdown), len(dd))
     st.caption("Colours: green = cheap, red = expensive, compared within the day. ★ marks the suggested charging window. "
                "All prices are per kWh including VAT, add-on, transport and taxes (if switched on).")
 else:
