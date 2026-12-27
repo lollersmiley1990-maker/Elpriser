@@ -430,6 +430,9 @@ def week_view(area, settings, live_mode, total, hours, show_breakdown=False):
     if bundle is None:
         st.info("No forecast model found. Run `train_final.py` and add `forecast/model.joblib` to the repository.")
         return
+    if any(c in bundle["feats"] for c in ("m90", "vol7", "trend7_30", "trend30_90", "vol7_rel")) and not hasattr(fcore, "TREND_FEATURES"):
+        st.error("This model needs the newer `forecast/fcore.py`. Upload `fcore.py` and `model.joblib` together, from the same training run.")
+        return
     try:
         hist, wx = load_history(), load_weather_now()
         res = week_forecast(bundle, hist, wx, int(time.time() // 1800))
@@ -445,6 +448,9 @@ def week_view(area, settings, live_mode, total, hours, show_breakdown=False):
         f"Estimate from weather forecasts and recent prices. Model trained on data up to {meta.get('trained_until', '?')}. "
         "Reliable for the next 2–3 days, rough further out."
     )
+    if res.get("missing_features"):
+        st.warning("The model file and `forecast/fcore.py` do not match (missing inputs: "
+                   + ", ".join(res["missing_features"][:6]) + "). Upload both files from the same training run.")
     if res["wind_missing"] > 0.2:
         st.warning("Part of the weather forecast is missing, so the estimate is less reliable than usual.")
     if meta.get("trained_until") and (today - pd.Timestamp(meta["trained_until"])).days > 75:
@@ -569,10 +575,9 @@ def week_view(area, settings, live_mode, total, hours, show_breakdown=False):
     with st.expander("How reliable is this?"):
         st.markdown(
             "Tested on 2025–2026, standing on each day as if the forecast was new:\n"
-            "- The average error on the spot price was about 19 øre/kWh two days ahead and 26 øre/kWh a week ahead "
+            "- The average error on the spot price was about 18 øre/kWh two days ahead and 25 øre/kWh a week ahead "
             "(prices swing about 38 øre around their average).\n"
-            "- The model found the cheapest day of the six in 56% of the weeks, and one of the two cheapest in 82% "
-            "(guessing gives 17% and 33%).\n"
+            "- The model found the cheapest day of the six in 57% of the weeks (guessing gives 17%).\n"
             "- Choosing the cheapest window of the week, instead of only looking at tomorrow's known prices, would have "
             "cost about 11 øre/kWh less if the car can wait 3 days, and about 20 øre/kWh less if it can wait 7 days "
             "(spot price, before VAT).\n"
@@ -625,8 +630,8 @@ def explain_view():
             "followed. The computer built hundreds of small decision trees, which are like chains of yes/no questions such "
             "as 'is it windy in Germany?' and 'is it evening?', and combined their answers into one estimate. To test it "
             "honestly we pretended to be in the past: for each period, the model only got to see data from before it, and "
-            "we then compared its guesses with what really happened. Two days ahead it is off by about 19 øre per kWh on "
-            "average, and a week ahead by about 26 øre. It is good at telling which day will be cheap, and less good at "
+            "we then compared its guesses with what really happened. Two days ahead it is off by about 18 øre per kWh on "
+            "average, and a week ahead by about 25 øre. It is good at telling which day will be cheap, and less good at "
             "single hours, so the grey band shows how far off it might be. It also knows nothing about gas prices or "
             "power plant breakdowns, which can shift prices in ways the weather cannot explain."
         )
@@ -641,8 +646,8 @@ def explain_view():
             "weekday, holidays) to the price. The price is expressed as a deviation from its 7-day average, which acts "
             "as the operating point and carries everything we cannot measure, such as fuel prices. Errors in the "
             "boundary conditions propagate to the output: a one-day weather forecast is accurate, but a seven-day wind "
-            "forecast is only weakly related to what actually happens. So the average price error grows from about 19 "
-            "øre/kWh two days ahead to about 26 øre/kWh a week ahead, and the grey band is a tolerance interval, like a "
+            "forecast is only weakly related to what actually happens. So the average price error grows from about 18 "
+            "øre/kWh two days ahead to about 25 øre/kWh a week ahead, and the grey band is a tolerance interval, like a "
             "measurement uncertainty, calibrated on the most recent 90 days so that roughly 80% of outcomes fall inside it."
         )
     with tcs:
@@ -650,7 +655,8 @@ def explain_view():
             f"It is a supervised regression on a panel of (origin day D, target hour, lead k = 2…7) examples, "
             f"{n_rows} rows in total, where each hour appears once per lead. The target is price minus the trailing "
             f"7-day mean known at D+1. The {n_feat} features are: calendar variables, the lead, the price 168 hours "
-            "earlier, trailing 7- and 30-day means, the 7-day mean for that hour of day, tomorrow's price for that hour, "
+            "earlier, trailing 7-, 30- and 90-day means, how fast the level has been changing, the size of the recent daily swings, "
+            "the 7-day mean for that hour of day, tomorrow's price for that hour, "
             "and weather aggregated over the 11 grid points, taken from the archived forecast issued k days before the "
             "target (Open-Meteo Previous Runs). That matches how the model is used live and avoids look-ahead leakage. "
             "The weather features are DK, German, Dutch and Swedish wind, offshore wind, DK and German solar radiation, "
@@ -659,18 +665,73 @@ def explain_view():
             "size 60, L2 regularisation 2 and native NaN handling. The 80% interval comes from two quantile models "
             "(τ = 0.1 and 0.9) trained on data older than 90 days, then widened per lead by a split-conformal correction, "
             "the 0.85-quantile of non-conformity scores on the last 90 days. A walk-forward backtest with quarterly refits "
-            "(Jan 2025 to Dec 2026, 103,818 forecasts) gave MAE 19.2 to 26.5 øre/kWh for D+2 to D+7 against 25.8 to 29.1 "
-            "for the best simple baseline (hourly profile of the last 7 days), 80 to 82% empirical coverage, and "
-            "a rank correlation of 0.68 when ordering the six forecast days. From D+4 the app replaces the model's hourly "
+            "(Jan 2025 to Dec 2026, 103,818 forecasts) gave MAE 17.8 to 24.7 øre/kWh for D+2 to D+7 against 25.8 to 29.1 "
+            "for the best simple baseline (hourly profile of the last 7 days), and it found the cheapest of the six days in "
+            "57% of the weeks (guessing: 17%). Adding the longer-term level and volatility features cut the error by about "
+            "7% and removed most of the under-forecasting seen when prices rose in 2026. From D+4 the app replaces the model's hourly "
             "shape with the 7-day profile, since the hybrid was better at picking charging windows. Limitations: no "
             "fuel, carbon, hydro, outage or interconnector features, only one price regime (2024 to 2026), and live "
             "inference feeds the latest forecast in as every lead's input."
+        )
+    st.markdown("##### And what is machine learning, anyway?")
+    m5, mhs, mme, mcs = st.tabs(["Like I'm 5", "High schooler", "Mechanical engineer", "Computer scientist"])
+    with m5:
+        st.write(
+            "Usually you teach a computer by giving it exact instructions, like a recipe. With machine learning you do "
+            "something different: you show it lots and lots of examples and let it work out the recipe by itself. It's a "
+            "bit like how you learned what a dog is. Nobody gave you a rule, you just saw many dogs and many things "
+            "that were not dogs, and after a while you could tell. We show the computer thousands of days: what the "
+            "weather forecast said and what the price turned out to be. It notices things like 'when it is windy, the "
+            "price is low', and later, when it sees a new day it has never seen, it makes a guess using what it learned. "
+            "It can be wrong, especially if the new day looks very different from the ones it learned from, like a "
+            "really strange Christmas."
+        )
+    with mhs:
+        st.write(
+            "In normal programming a person writes the rules. In machine learning you give an algorithm data, both the "
+            "inputs and the correct answers, and it works out the rules itself by adjusting a lot of internal numbers "
+            "(called parameters) until its predictions come close to the correct answers. This is the same idea as "
+            "drawing a best-fit line through points in a maths class (y = ax + b), except that there can be thousands of "
+            "numbers to adjust and many inputs at once. The important part is testing: you keep some data hidden "
+            "during learning and check the model on it afterwards. A model that only memorised the examples is like a "
+            "student who learned last year's exam answers by heart. It does well on old questions and fails on new ones. "
+            "This is called overfitting. A model finds patterns, not reasons: it can learn that two things go together "
+            "without knowing why, and if you feed it poor data you get poor predictions."
+        )
+    with mme:
+        st.write(
+            "Think of it as system identification. Instead of deriving the equations of a system from physics, you "
+            "fit a flexible function y = f(x; θ) to measured input and output data by minimising an error measure, the "
+            "loss, in the same spirit as least-squares curve fitting but with a function that can bend to almost any "
+            "shape. The parameters θ are found by an optimiser, and in gradient boosting this happens one term at a time: "
+            "each new small model is fitted to the leftover error of all the previous ones, like adding correction terms "
+            "until the residuals are small. Validation is done on data that was not used for fitting, like calibrating on "
+            "one test run and checking on another. A model with too much freedom fits the measurement noise, like a "
+            "high-order polynomial, and then does badly on a new run. It is reliable inside the range of operating "
+            "conditions it was calibrated on and unreliable outside it, so a change in the market is like running the "
+            "machine outside its calibrated envelope. It has no physical guarantees, and its uncertainty has to be "
+            "measured from how large the errors were on the validation data."
+        )
+    with mcs:
+        st.write(
+            "Supervised learning means choosing a function f from a hypothesis class H that minimises the empirical risk "
+            "on a dataset D = {(xᵢ, yᵢ)}, plus a regularisation term, in the hope that it generalises to unseen data from "
+            "the same distribution. Gradient boosting builds f as an additive ensemble of shallow regression trees. Each "
+            "tree is fitted by stagewise optimisation to the negative gradient (the pseudo-residuals) of the loss, "
+            "scaled by a learning rate. The learning rate, the number of leaves, the minimum leaf size and the L2 penalty "
+            "control the bias–variance trade-off. With time series the usual i.i.d. assumption fails and random "
+            "cross-validation leaks the future into training, so evaluation has to be walk-forward. Non-stationarity "
+            "(covariate and concept shift, for example a changing generation mix or a new market resolution) degrades "
+            "performance over time, so you monitor error by period and retrain, possibly with recency weights. Prediction "
+            "intervals come from quantile loss plus conformal calibration on held-out data. None of this gives causal "
+            "guarantees: the model captures associations in the data it was trained on."
         )
     st.caption("Accuracy figures come from the backtest in `forecast/backtest.py`. The model is retrained from time to time.")
 
 
 def style_fig(fig, height=360, **kw):
-    fig.update_layout(height=height, margin=dict(l=10, r=10, t=30, b=10), plot_bgcolor="white", paper_bgcolor="white",
+    margin = kw.pop("margin", dict(l=10, r=10, t=30, b=10))
+    fig.update_layout(height=height, margin=margin, plot_bgcolor="white", paper_bgcolor="white",
                       font=dict(color=DARK), **kw)
     return fig
 
@@ -896,6 +957,103 @@ def stats_view():
     st.caption("Statistics are calculated from the same price history the forecast was trained on, and refreshed when the data is.")
 
 
+SUN_DIRECTIONS = {"South": 0, "South-east": -45, "South-west": 45, "East": -90, "West": 90}
+
+
+@st.cache_data(ttl=3 * 3600, show_spinner="Loading sun forecast…")
+def load_sun(lat: float, lon: float, tilt: float, azimuth: float):
+    """Open-Meteo: irradiance on a tilted panel for the next 8 days, plus daily sunshine hours."""
+    params = {
+        "latitude": lat, "longitude": lon, "hourly": "global_tilted_irradiance,shortwave_radiation,cloud_cover",
+        "daily": "sunshine_duration", "tilt": tilt, "azimuth": azimuth, "forecast_days": 8, "timezone": "Europe/Copenhagen",
+    }
+    r = requests.get(OPEN_METEO, params=params, timeout=60)
+    r.raise_for_status()
+    j = r.json()
+    h = pd.DataFrame(j["hourly"])
+    h["time"] = pd.to_datetime(h["time"])
+    dly = pd.DataFrame(j["daily"])
+    dly["time"] = pd.to_datetime(dly["time"])
+    return h, dly
+
+
+def sun_view():
+    st.subheader("Sun forecast for solar panels")
+    st.caption("Weather-model forecast of the sunshine hitting the panels, turned into an estimate of how much electricity they make. "
+               "Useful for deciding when to charge from the sun instead of from the grid.")
+    with st.expander("Location and panels", expanded=False):
+        c1, c2, c3 = st.columns(3)
+        lat = c1.number_input("Latitude", value=56.17, format="%.2f", help="Default: Silkeborg")
+        lon = c1.number_input("Longitude", value=9.55, format="%.2f")
+        kwp = c2.number_input("Panel size (kWp)", 0.5, 50.0, 6.0, 0.5, help="The peak power printed on the inverter or the contract.")
+        direction = c2.selectbox("Panels face", list(SUN_DIRECTIONS), index=0)
+        tilt = c3.number_input("Tilt (degrees)", 0, 90, 35, help="0 = flat, 90 = vertical. Most roofs are 25 to 45.")
+        pr = c3.number_input("Performance factor", 0.4, 1.0, 0.80, 0.01,
+                             help="Real output compared with the ideal. 0.75 to 0.85 is typical; lower with shade, dirt or snow.")
+        cons = c1.number_input("Car consumption (kWh/100 km)", 8.0, 40.0, 18.0, 0.5)
+    try:
+        h, dly = load_sun(round(lat, 2), round(lon, 2), float(tilt), float(SUN_DIRECTIONS[direction]))
+    except Exception as e:  # noqa: BLE001
+        st.error(f"Could not load the sun forecast: {e}")
+        return
+
+    # Open-Meteo values are the mean over the PRECEDING hour, so the hour ends at 'time'.
+    h["start"] = h["time"] - pd.Timedelta(hours=1)
+    h["kw"] = h["global_tilted_irradiance"].fillna(0).clip(lower=0) / 1000.0 * kwp * pr
+    h["day"] = h["start"].dt.normalize()
+    sunshine = dict(zip(dly["time"].dt.normalize(), dly["sunshine_duration"].fillna(0) / 3600.0))
+    rows = []
+    for day, g in h.groupby("day"):
+        peak = g["kw"].max()
+        if peak > 0.05:
+            on = g[g["kw"] >= 0.25 * peak]
+            best = f"{on['start'].min():%H}–{on['start'].max() + pd.Timedelta(hours=1):%H}"
+        else:
+            best = "–"
+        kwh = g["kw"].sum()
+        rows.append({"day": day, "label": f"{day:%a %d %b}", "kwh": kwh, "peak": peak, "sun": sunshine.get(day, 0.0),
+                     "km": kwh / cons * 100, "best": best})
+    days = pd.DataFrame(rows)
+    days = days[days["day"] >= pd.Timestamp.now(tz=TZ).normalize().tz_localize(None)].reset_index(drop=True)
+
+    top = days.loc[days["kwh"].idxmax()]
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Today", f"{days.iloc[0]['kwh']:.1f} kWh")
+    c1.caption(f"{days.iloc[0]['sun']:.1f} sun hours, about {days.iloc[0]['km']:.0f} km of driving")
+    if len(days) > 1:
+        c2.metric("Tomorrow", f"{days.iloc[1]['kwh']:.1f} kWh")
+        c2.caption(f"{days.iloc[1]['sun']:.1f} sun hours, about {days.iloc[1]['km']:.0f} km")
+    c3.metric("Sunniest day", f"{top['label']}")
+    c3.caption(f"{top['kwh']:.1f} kWh, {top['sun']:.1f} sun hours, about {top['km']:.0f} km")
+
+    fig = go.Figure(go.Bar(
+        x=days["label"], y=days["kwh"], marker_color="#f2b134", text=[f"{v:.1f}" for v in days["kwh"]], textposition="outside",
+        hovertext=[f"{r.label}: {r.kwh:.1f} kWh, {r.sun:.1f} sun hours" for r in days.itertuples()], hoverinfo="text"))
+    fig.update_yaxes(title="kWh per day", rangemode="tozero")
+    st.plotly_chart(style_fig(fig, 280), width="stretch")
+
+    st.markdown("**Per day**")
+    table = pd.DataFrame({
+        "Day": days["label"], "Sun hours": days["sun"].map(lambda v: f"{v:.1f}"),
+        "Expected (kWh)": days["kwh"].map(lambda v: f"{v:.1f}"), "≈ km of driving": days["km"].map(lambda v: f"{v:.0f}"),
+        "Peak (kW)": days["peak"].map(lambda v: f"{v:.1f}"), "Best hours": days["best"]})
+    st.dataframe(table, hide_index=True, width="stretch")
+
+    hh = h[h["day"].isin(days["day"])]
+    x = hh["start"] + pd.Timedelta(minutes=30)
+    fig = go.Figure(go.Bar(x=x, y=hh["kw"], width=3600 * 1000 * 0.9, marker_color="#f2b134",
+                           hovertext=[f"{t:%a %H}–{t + pd.Timedelta(hours=1):%H}: {v:.1f} kW" for t, v in zip(hh["start"], hh["kw"])],
+                           hoverinfo="text"))
+    add_day_labels(fig, hh["start"].min(), hh["start"].max() + pd.Timedelta(hours=1), lambda d: f"{pd.Timestamp(d):%a %d %b}")
+    fig.update_yaxes(title="kW", rangemode="tozero")
+    fig.update_xaxes(tickformat="%H", dtick=6 * 3600 * 1000)
+    st.plotly_chart(style_fig(fig, 320, margin=dict(l=10, r=10, t=56, b=10)), width="stretch")
+    st.caption("Estimate = forecast sunshine on a panel with your tilt and direction × panel size × performance factor. "
+               "The next 2 to 3 days are the most reliable; clouds are hard to forecast further out. In winter the sun is low, "
+               "snow or shade can cut output, and the numbers are small. Compare a few days with the inverter's app and "
+               "adjust the performance factor until they match.")
+
+
 def find_window_hourly(d: pd.DataFrame, hours: int, now: pd.Timestamp):
     """Cheapest run of `hours` consecutive hours (data is hourly here), starting from now."""
     n = hours
@@ -967,8 +1125,11 @@ settings = {"addon": addon, "total": total, "winter": winter, "summer": summer, 
 # Main page
 # ----------------------------------------------------------------------------
 st.title("⚡ Electricity price for charging")
-view = st.radio("View", ["Today and tomorrow", "Week ahead (estimate)", "Statistics", "How the forecast works"],
+view = st.radio("View", ["Today and tomorrow", "Week ahead (estimate)", "Sun forecast", "Statistics", "How the forecast works"],
                 horizontal=True, label_visibility="collapsed")
+if view.startswith("Sun"):
+    sun_view()
+    st.stop()
 if view.startswith("Stat"):
     stats_view()
     st.stop()
