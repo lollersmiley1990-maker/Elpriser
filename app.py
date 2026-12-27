@@ -33,7 +33,16 @@ st.set_page_config(page_title="Charging prices – Denmark", page_icon="⚡", la
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "forecast"))
 try:  # the week-ahead view needs scikit-learn; the rest of the app works without it
+    import importlib
+
     import fcore
+
+    # A running app keeps imported modules in memory. Reload fcore.py whenever the file has changed on disk,
+    # so a new version takes effect without having to reboot the app.
+    _fc_mtime = (HERE / "forecast" / "fcore.py").stat().st_mtime
+    if getattr(fcore, "_app_mtime", None) != _fc_mtime:
+        fcore = importlib.reload(fcore)
+        fcore._app_mtime = _fc_mtime
 except Exception as _e:  # noqa: BLE001
     fcore, _fcore_error = None, str(_e)
 MODEL_PATH = HERE / "forecast" / "model.joblib"
