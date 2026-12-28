@@ -428,7 +428,9 @@ def conf_label(kind: str, lead: int) -> str:
     return "known" if kind == "known" else "good" if lead <= 3 else "fair" if lead == 4 else "rough"
 
 
-def week_view(area, settings, live_mode, total, hours, show_breakdown=False):
+def week_frame(area, settings, live_mode, total):
+    """Prices for the coming days (known tomorrow + forecast), all-in, hour by hour. Shows its own messages and
+    returns None if the forecast cannot be made."""
     if fcore is None:
         st.error(f"The forecast code could not be loaded: {_fcore_error}")
         return
@@ -485,6 +487,15 @@ def week_view(area, settings, live_mode, total, hours, show_breakdown=False):
     d["conf"] = [conf_label(k, int(ld)) for k, ld in zip(d["kind"], d["lead"])]
     # hourly rows: the model works hourly, so a "slot" here is one hour
     d["end"] = d["start"] + pd.Timedelta(hours=1)
+
+    return {"d": d, "res": res, "now": now, "today": today, "hist": hist, "tariff_err": tariff_err}
+
+
+def week_view(area, settings, live_mode, total, hours, show_breakdown=False):
+    ctx = week_frame(area, settings, live_mode, total)
+    if ctx is None:
+        return
+    d, res, now, today, hist, tariff_err = (ctx[k] for k in ("d", "res", "now", "today", "hist", "tariff_err"))
 
     daily = d.groupby("day").agg(price=("price", "mean"), kind=("kind", "first"), lead=("lead", "first"),
                                  n=("price", "size")).reset_index()
@@ -1063,6 +1074,162 @@ def sun_view():
                "adjust the performance factor until they match.")
 
 
+def best_blocks(prices, avail, m, k):
+    """Cheapest way to pick m hours in at most k separate runs (dynamic programming).
+    prices: price per hour, avail: which hours may be used. Returns (list of (first, last_exclusive), total) or None."""
+    n = len(prices)
+    INF = float("inf")
+    f = np.full((n + 1, m + 1, k + 1, 2), INF)
+    prev = np.zeros((n + 1, m + 1, k + 1, 2, 3), dtype=np.int16)
+    took = np.zeros((n + 1, m + 1, k + 1, 2), dtype=bool)
+    f[0, 0, 0, 0] = 0.0
+    for t in range(n):
+        for j in range(m + 1):
+            for c in range(k + 1):
+                for st_ in (0, 1):
+                    cur = f[t, j, c, st_]
+                    if cur == INF:
+                        continue
+                    if cur < f[t + 1, j, c, 0]:                      # skip this hour
+                        f[t + 1, j, c, 0] = cur
+                        prev[t + 1, j, c, 0] = (j, c, st_)
+                        took[t + 1, j, c, 0] = False
+                    if avail[t] and j < m:                           # charge in this hour
+                        nc = c if st_ == 1 else c + 1
+                        if nc <= k and cur + prices[t] < f[t + 1, j + 1, nc, 1]:
+                            f[t + 1, j + 1, nc, 1] = cur + prices[t]
+                            prev[t + 1, j + 1, nc, 1] = (j, c, st_)
+                            took[t + 1, j + 1, nc, 1] = True
+    end = [(f[n, m, c, st_], c, st_) for c in range(k + 1) for st_ in (0, 1)]
+    best, c, st_ = min(end)
+    if best == INF:
+        return None
+    chosen, j = [], m
+    for t in range(n, 0, -1):
+        pj, pc, ps = prev[t, j, c, st_]
+        if took[t, j, c, st_]:
+            chosen.append(t - 1)
+        j, c, st_ = int(pj), int(pc), int(ps)
+    chosen.sort()
+    blocks = []
+    for i in chosen:
+        if blocks and blocks[-1][1] == i:
+            blocks[-1][1] = i + 1
+        else:
+            blocks.append([i, i + 1])
+    return [tuple(b) for b in blocks], float(best)
+
+
+def plan_view(area, settings, live_mode, total):
+    st.subheader("Charging plan")
+    st.caption("The cheapest hours to charge, using tomorrow's known prices and the forecast for the days after. "
+               "Compare charging in one go with splitting it over two or three sessions.")
+    ctx = week_frame(area, settings, live_mode, total)
+    if ctx is None:
+        return
+    d, now = ctx["d"].copy(), ctx["now"]
+    d = d.sort_values("start").reset_index(drop=True)
+    day_labels = {x: f"{x:%a %d %b}" for x in sorted(d["day"].unique())}
+
+    c1, c2, c3 = st.columns(3)
+    energy = c1.number_input("Energy to charge (kWh)", 1.0, 200.0, 30.0, 1.0, help="How much the battery needs, not its size.")
+    power = c2.number_input("Charger power (kW)", 1.4, 22.0, 11.0, 0.1,
+                            help="3.7 kW = single phase 16 A, 7.4 kW = single phase 32 A, 11 kW = three phase 16 A.")
+    m = max(1, int(np.ceil(energy / power - 1e-9)))
+    c3.metric("Charging time", f"{energy / power:.1f} hours")
+    c3.caption(f"Planned as {m} hour{'s' if m != 1 else ''}, with the energy spread evenly over them.")
+
+    labels = list(day_labels.values())
+    first_ok = (now.floor("h") + pd.Timedelta(hours=1)).tz_localize(None)
+    i0 = labels.index(day_labels[first_ok.normalize()]) if first_ok.normalize() in day_labels else 0
+    p1, p2, p3, p4 = st.columns(4)
+    from_day = p1.selectbox("Plugged in from", labels, index=i0)
+    from_time = p2.time_input("at", value=first_ok.time(), key="plan_from_time")
+    by_day = p3.selectbox("Ready by", labels, index=len(labels) - 1)
+    by_time = p4.time_input("at ", value=pd.Timestamp("07:00").time(), key="plan_by_time")
+    inv = {v: k for k, v in day_labels.items()}
+    start_at = (inv[from_day] + pd.Timedelta(hours=from_time.hour, minutes=from_time.minute)).tz_localize(TZ)
+    end_at = (inv[by_day] + pd.Timedelta(hours=by_time.hour, minutes=by_time.minute)).tz_localize(TZ)
+    start_at = max(start_at, now.floor("h") + pd.Timedelta(hours=1))
+    avail = ((d["start"] >= start_at) & (d["end"] <= end_at)).to_numpy()
+    if avail.sum() < m:
+        st.warning("There are not enough hours between 'plugged in' and 'ready by' for this charge. Allow more time or lower the energy.")
+        return
+
+    price = d["price"].to_numpy()
+    per_kwh = energy / m                          # kWh in each charging hour
+    def cost_of(idx):
+        return per_kwh * float(price[idx].sum())
+
+    plans = {}
+    first = np.flatnonzero(avail)[:m]            # charge as soon as plugged in, in one run
+    plans["Charge right away"] = [(int(first[0]), int(first[-1]) + 1)] if len(first) else None
+    for k, name in ((1, "All in one go"), (2, "Two sessions"), (3, "Three sessions")):
+        r = best_blocks(price, avail, m, k)
+        plans[name] = r[0] if r else None
+    cheap = np.sort(np.flatnonzero(avail)[np.argsort(price[avail])[:m]])
+    runs = []
+    for i in cheap:
+        if runs and runs[-1][1] == i:
+            runs[-1][1] = i + 1
+        else:
+            runs.append([i, i + 1])
+    plans["Cheapest hours (any number of sessions)"] = [tuple(r) for r in runs]
+
+    def idx_of(blocks):
+        return np.concatenate([np.arange(a, b) for a, b in blocks])
+
+    def describe(blocks):
+        out = []
+        for a, b in blocks:
+            s0, e0 = d.loc[a, "start"], d.loc[b - 1, "end"]
+            crosses = (e0 - pd.Timedelta(minutes=1)).date() != s0.date()      # runs past midnight: name the end day too
+            out.append(f"{s0:%a %H}–{e0:%a %H}" if crosses else f"{s0:%a %H}–{e0:%H}")
+        return " + ".join(out)
+
+    base_cost = cost_of(idx_of(plans["Charge right away"]))
+    rows, sel = [], {}
+    for name, blocks in plans.items():
+        if not blocks:
+            continue
+        idx = idx_of(blocks)
+        cst = cost_of(idx)
+        avg = float(price[idx].mean())
+        lo, hi = float(d.loc[idx, "lo_total"].mean()) * energy, float(d.loc[idx, "hi_total"].mean()) * energy
+        sel[name] = idx
+        rows.append({"Plan": name, "Sessions": len(blocks), "When": describe(blocks), "Average (kr/kWh)": kr(avg),
+                     "Total cost (kr)": f"{cst:.0f}".replace(".", ","), "Likely range (kr)": f"{lo:.0f} – {hi:.0f}",
+                     "Saving vs charging right away": f"{base_cost - cst:.0f} kr ({(base_cost - cst) / base_cost:+.0%})".replace("+", "").replace(".", ",") if base_cost > 0 else "–",
+                     "Certainty": d.loc[idx, "conf"].map({"known": 0, "good": 1, "fair": 2, "rough": 3}).max()})
+    certainty = {0: "known", 1: "good", 2: "fair", 3: "rough"}
+    for r in rows:
+        r["Certainty"] = certainty[int(r["Certainty"])]
+    table = pd.DataFrame(rows)
+    st.dataframe(table, hide_index=True, width="stretch")
+
+    one = cost_of(idx_of(plans["All in one go"])) if plans.get("All in one go") else None
+    two = cost_of(idx_of(plans["Two sessions"])) if plans.get("Two sessions") else None
+    three = cost_of(idx_of(plans["Three sessions"])) if plans.get("Three sessions") else None
+    if one is not None and two is not None and three is not None:
+        st.markdown(f"**Is it worth splitting?** Two sessions save **{one - two:.0f} kr** compared with one go, "
+                    f"three sessions **{one - three:.0f} kr**. Every split means plugging in (or the charger starting) more than once, "
+                    "so the extra saving has to be worth the planning. A smart charger or a timer in the car can do it for you.")
+
+    pick = st.radio("Show on the chart", [n for n in plans if plans[n]], horizontal=True, index=min(1, len(sel) - 1))
+    x = d["start"].dt.tz_localize(None) + pd.Timedelta(minutes=30)
+    colors = np.where(np.isin(np.arange(len(d)), sel[pick]), "#0f8f74", np.where(avail, "#b4c3d6", "#e3e7ea"))
+    fig = go.Figure(go.Bar(x=x, y=d["price"], width=3600 * 1000 * 0.9, marker_color=list(colors),
+                           hovertext=[f"{r.start:%a %H}–{r.end:%H}: {kr(r.price)} kr/kWh ({r.conf})" for r in d.itertuples()],
+                           hoverinfo="text"))
+    add_day_labels(fig, d["start"].min().tz_localize(None), d["end"].max().tz_localize(None), lambda dd: f"{pd.Timestamp(dd):%a %d %b}")
+    fig.update_yaxes(title="kr/kWh (all included)", rangemode="tozero")
+    fig.update_xaxes(tickformat="%H", dtick=6 * 3600 * 1000)
+    st.plotly_chart(style_fig(fig, 340, margin=dict(l=10, r=10, t=56, b=10)), width="stretch")
+    st.caption("Green = the hours charged in the chosen plan, blue-grey = hours you could have used, pale = outside your plugged-in window. "
+               "Only tomorrow's prices are certain; the later days are estimates and the plan will change as the real prices are published each afternoon. "
+               "The hourly plan assumes the charger can start and stop within the hour.")
+
+
 def find_window_hourly(d: pd.DataFrame, hours: int, now: pd.Timestamp):
     """Cheapest run of `hours` consecutive hours (data is hourly here), starting from now."""
     n = hours
@@ -1134,8 +1301,11 @@ settings = {"addon": addon, "total": total, "winter": winter, "summer": summer, 
 # Main page
 # ----------------------------------------------------------------------------
 st.title("⚡ Electricity price for charging")
-view = st.radio("View", ["Today and tomorrow", "Week ahead (estimate)", "Sun forecast", "Statistics", "How the forecast works"],
-                horizontal=True, label_visibility="collapsed")
+view = st.radio("View", ["Today and tomorrow", "Week ahead (estimate)", "Charging plan", "Sun forecast", "Statistics",
+                         "How the forecast works"], horizontal=True, label_visibility="collapsed")
+if view.startswith("Charging"):
+    plan_view(area, settings, live_mode, total)
+    st.stop()
 if view.startswith("Sun"):
     sun_view()
     st.stop()
