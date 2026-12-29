@@ -30,6 +30,59 @@ BLUE, DARK = "#1473e6", "#1c1f22"
 
 st.set_page_config(page_title="Charging prices – Denmark", page_icon="⚡", layout="wide")
 
+def _detect_mobile() -> bool:
+    """Phone layout: ?layout=phone (or ?layout=desktop) in the address wins, otherwise the browser's user agent decides."""
+    try:
+        q = st.query_params.get("layout")
+        if q in ("phone", "mobile"):
+            return True
+        if q in ("desktop", "wide"):
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        ua = st.context.headers.get("User-Agent", "") or ""
+        return ("Mobi" in ua) or ("iPhone" in ua)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+MOBILE = _detect_mobile()
+
+BASE_CSS = (
+    ".cg{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:.3rem 0 .8rem}"
+    ".cg div{border:1px solid rgba(128,128,128,.35);border-radius:8px;padding:8px 12px}"
+    ".cg small{display:block;opacity:.7;line-height:1.3}"
+    ".cg b{display:block;font-size:1.35rem;line-height:1.3}"
+    "@media (max-width:640px){"
+    ".block-container,[data-testid='stMainBlockContainer']{padding:1rem .7rem 3rem !important}"
+    "h1{font-size:1.6rem !important}h2,h3{font-size:1.25rem !important}"
+    "[data-testid='stMetricValue']{font-size:1.5rem}"
+    ".tg div{padding:9px 10px;font-size:.95rem}"
+    ".cg b{font-size:1.2rem}}"
+)
+st.markdown(f"<style>{BASE_CSS}</style>", unsafe_allow_html=True)
+
+
+def plot(fig):
+    """Show a Plotly chart. On a phone the chart must not capture swipes (so the page still scrolls) and the toolbar is hidden."""
+    if MOBILE:
+        fig.update_layout(dragmode=False)
+        fig.update_xaxes(fixedrange=True)
+        fig.update_yaxes(fixedrange=True)
+        st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+    else:
+        st.plotly_chart(fig, width="stretch")
+
+
+def cards(items):
+    """Summary boxes that sit side by side on a wide screen and wrap to two per row on a phone.
+    items: list of (label, value, caption)."""
+    html = '<div class="cg">' + "".join(
+        f"<div><small>{lab}</small><b>{val}</b><small>{cap}</small></div>" for lab, val, cap in items) + "</div>"
+    st.markdown(html, unsafe_allow_html=True)
+
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "forecast"))
 try:  # the week-ahead view needs scikit-learn; the rest of the app works without it
@@ -506,15 +559,14 @@ def week_view(area, settings, live_mode, total, hours, show_breakdown=False):
 
     # --- best window over the whole week, and per day
     best = find_window_hourly(d, hours, now)
-    c1, c2 = st.columns(2)
-    c1.metric("Cheapest day", f"{cheapest['label']}")
-    c1.caption(f"{kr(cheapest['price'])} kr/kWh on average ({cheapest['conf']})")
+    items = [("Cheapest day", cheapest["label"], f"{kr(cheapest['price'])} kr/kWh on average ({cheapest['conf']})")]
     if best:
         sub = d.iloc[best["i"]: best["i"] + best["n"]]
-        c2.metric(f"Cheapest {hours}-hour window", f"{best['start']:%a %H:%M} – {best['end']:%H:%M}")
-        c2.caption(f"{kr(best['avg'])} kr/kWh, likely {kr(sub['lo_total'].mean())}–{kr(sub['hi_total'].mean())} ({sub['conf'].iloc[0]})")
+        items.append((f"Cheapest {hours}-hour window", f"{best['start']:%a %H:%M} – {best['end']:%H:%M}",
+                      f"{kr(best['avg'])} kr/kWh, likely {kr(sub['lo_total'].mean())}–{kr(sub['hi_total'].mean())} ({sub['conf'].iloc[0]})"))
     else:
-        c2.metric(f"Cheapest {hours}-hour window", "–")
+        items.append((f"Cheapest {hours}-hour window", "–", ""))
+    cards(items)
 
     # --- daily bars
     opacity = {"known": 1.0, "good": 0.85, "fair": 0.6, "rough": 0.4}
@@ -529,7 +581,7 @@ def week_view(area, settings, live_mode, total, hours, show_breakdown=False):
                       title=dict(text="Average price per day (kr/kWh, all included) – fainter bars are less certain; outline = cheapest",
                                  font=dict(size=14)),
                       yaxis=dict(title="kr/kWh", gridcolor="#e3e8e6", rangemode="tozero"))
-    st.plotly_chart(fig, width="stretch")
+    plot(fig)
 
     # --- best window per day
     rows = []
@@ -546,10 +598,11 @@ def week_view(area, settings, live_mode, total, hours, show_breakdown=False):
                      "Likely range": f"{kr(s['lo_total'].mean())} – {kr(s['hi_total'].mean())}",
                      "Certainty": s["conf"].iloc[0]})
     st.markdown(f"**Cheapest {hours}-hour window each day**")
-    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    day_table = pd.DataFrame(rows)
+    st.dataframe(day_table.drop(columns=["Likely range"]) if MOBILE else day_table, hide_index=True, width="stretch")
 
     # --- hourly prices: chart or table
-    show = st.radio("Show hourly prices as", ["Chart", "Table", "Tiles"], horizontal=True, key="week_display")
+    show = st.radio("Show hourly prices as", ["Chart", "Table", "Tiles"], index=2 if MOBILE else 0, horizontal=True, key="week_display")
     if show == "Tiles":
         d["approx"] = d["kind"] == "estimate"
         show_tiles(d, pd.Timedelta(hours=1), now, {"start": best["start"], "end": best["end"]} if best else None,
@@ -589,7 +642,7 @@ def week_view(area, settings, live_mode, total, hours, show_breakdown=False):
                           legend=dict(orientation="h", yanchor="top", y=-0.12, x=0),
                           yaxis=dict(title="kr/kWh", gridcolor="#e3e8e6", zerolinecolor="#9aa5a1"),
                           xaxis=dict(tickformat="%H", dtick=6 * 3600 * 1000, gridcolor="#eef1f0"), hovermode="closest")
-        st.plotly_chart(fig, width="stretch")
+        plot(fig)
     if tariff_err and live_mode and total:
         st.caption(f"Could not refresh live tariffs ({tariff_err}). Using the last known or your own values.")
     with st.expander("How reliable is this?"):
@@ -746,11 +799,21 @@ def explain_view():
             "intervals come from quantile loss plus conformal calibration on held-out data. None of this gives causal "
             "guarantees: the model captures associations in the data it was trained on."
         )
+    with st.expander("Using the app on a phone"):
+        st.markdown(
+            "- **Add it to the home screen** so it opens like an app. On an iPhone: open the page in Safari, press the share button, "
+            "then 'Add to Home Screen'. On Android: open it in Chrome, press the three dots, then 'Add to Home screen' or 'Install app'.\n"
+            "- The phone layout switches on by itself. If it ever does not, add `?layout=phone` to the end of the web address and save that as the bookmark.\n"
+            "- Choose the page you want in the box at the top. The settings are in the box called 'Settings' right below it.\n"
+            "- Swipe up and down on the page as usual. Press a tile or a bar to see its details."
+        )
     st.caption("Accuracy figures come from the backtest in `forecast/backtest.py`. The model is retrained from time to time.")
 
 
 def style_fig(fig, height=360, **kw):
     margin = kw.pop("margin", dict(l=10, r=10, t=30, b=10))
+    if MOBILE:
+        height = min(height, 300)
     fig.update_layout(height=height, margin=margin, plot_bgcolor="white", paper_bgcolor="white",
                       font=dict(color=DARK), **kw)
     return fig
@@ -788,7 +851,7 @@ def stats_view():
                                    colorbar=dict(title="%"),
                                    hovertemplate="%{y} %{x}:00<br>%{z:+.0f}% vs the week<extra></extra>"))
         fig.update_yaxes(autorange="reversed")
-        st.plotly_chart(style_fig(fig, 340), width="stretch")
+        plot(style_fig(fig, 340))
         c1, c2 = st.columns(2)
         with c1:
             st.markdown("**Hour of the day, by season** (% vs the day's average)")
@@ -796,14 +859,14 @@ def stats_view():
             for season, vals in S["season_hours"].items():
                 fig.add_scatter(x=hours, y=vals, mode="lines", name=season)
             fig.add_hline(y=0, line_color="#9aa5a1", line_width=1)
-            st.plotly_chart(style_fig(fig, 320, legend=dict(orientation="h", y=-0.15)), width="stretch")
+            plot(style_fig(fig, 320, legend=dict(orientation="h", y=-0.15)))
         with c2:
             st.markdown("**Weekday** (% vs the week's average, with 95% range)")
             wd = S["weekday"]
             fig = go.Figure(go.Bar(x=days, y=wd["mean"], marker_color=BLUE,
                                    error_y=dict(type="data", array=[1.96 * v for v in wd["sem"]])))
             fig.add_hline(y=0, line_color="#9aa5a1", line_width=1)
-            st.plotly_chart(style_fig(fig, 320), width="stretch")
+            plot(style_fig(fig, 320))
     with t2:
         st.markdown("**Average spot price per month (øre/kWh)**")
         mt = S["month_table"]
@@ -811,7 +874,7 @@ def stats_view():
                                    colorscale="YlOrRd", texttemplate="%{z:.0f}",
                                    hovertemplate="%{y} %{x}: %{z:.0f} øre/kWh<extra></extra>", colorbar=dict(title="øre")))
         fig.update_yaxes(autorange="reversed")
-        st.plotly_chart(style_fig(fig, 300), width="stretch")
+        plot(style_fig(fig, 300))
         mr = S["month_rel"]
         st.markdown(f"**Which months are cheap?** Each month vs the average of its year (%), mean of {mr['years']} full years; "
                     "the line shows the best and worst year.")
@@ -820,7 +883,7 @@ def stats_view():
         fig = go.Figure(go.Bar(x=[m[:3] for m in months], y=mr["mean"], marker_color=BLUE,
                                error_y=dict(type="data", array=up, arrayminus=dn)))
         fig.add_hline(y=0, line_color="#9aa5a1", line_width=1)
-        st.plotly_chart(style_fig(fig, 320), width="stretch")
+        plot(style_fig(fig, 320))
         st.caption("With only a few years of data, a 'cheap month' is as much about that year's weather and gas price as about the calendar.")
         tr = S.get("trends")
         if tr and len(tr["years"]) >= 2:
@@ -828,11 +891,11 @@ def stats_view():
             with c1:
                 st.markdown("**The solar duck:** how much dearer the evening (19–21) is than the midday (12–14) in May–August, per year (% of the day's average)")
                 fig = go.Figure(go.Bar(x=[str(y) for y in tr["years"]], y=tr["duck"], marker_color=BLUE))
-                st.plotly_chart(style_fig(fig, 280), width="stretch")
+                plot(style_fig(fig, 280))
             with c2:
                 st.markdown("**The roller coaster:** average gap between the dearest and cheapest hour of a day, per year (% of the day's average)")
                 fig = go.Figure(go.Bar(x=[str(y) for y in tr["years"]], y=tr["swing"], marker_color=BLUE))
-                st.plotly_chart(style_fig(fig, 280), width="stretch")
+                plot(style_fig(fig, 280))
     with t3:
         st.markdown("**Does the moon move the price?** Price of each day vs the surrounding 29 days, by moon phase. "
                     "Bars show the average over all lunar cycles in the data, whiskers the 95% range.")
@@ -843,7 +906,7 @@ def stats_view():
             error_y=dict(type="data", array=[m["ci"] for m in mo])))
         fig.add_hline(y=0, line_color="#9aa5a1", line_width=1)
         fig.update_yaxes(title="% vs surrounding month")
-        st.plotly_chart(style_fig(fig, 340), width="stretch")
+        plot(style_fig(fig, 340))
         sig = [m["phase"] for m in mo if abs(m["mean"]) > m["ci"]]
         st.markdown(
             f"{mo[0]['cycles']} lunar cycles. "
@@ -860,7 +923,7 @@ def stats_view():
                                    marker_color=BLUE, hovertext=[f"{h['name']}: {h['effect']:+.0f}% ({h['years']} times)" for h in hol],
                                    hoverinfo="text"))
             fig.add_vline(x=0, line_color="#9aa5a1", line_width=1)
-            st.plotly_chart(style_fig(fig, max(260, 26 * len(hol) + 60)), width="stretch")
+            plot(style_fig(fig, max(260, 26 * len(hol) + 60)))
         rec = S["records"]
         c1, c2 = st.columns(2)
         with c1:
@@ -889,7 +952,7 @@ def stats_view():
             fig.add_hrect(y0=p["p10"], y1=p["p90"], fillcolor="rgba(20,115,230,0.12)", line_width=0)
             fig.add_hline(y=p["median"], line_color="#9aa5a1", line_dash="dot")
             fig.update_yaxes(title="% change")
-            st.plotly_chart(style_fig(fig, 300), width="stretch")
+            plot(style_fig(fig, 300))
             st.caption(f"Average {bf['avg']:+.1f}%. Autumn gets colder and darker every week, so prices usually rise a little: the median autumn week changes {p['median']:+.1f}% "
                        f"({p['n']} weeks compared). Black Friday week ranks higher than {bf['percentile']:.0f}% of them.")
         nb = S.get("neighbour_holidays")
@@ -902,7 +965,7 @@ def stats_view():
                                    hovertext=[f"{n}: {nb['countries'][n]['mean']:+.1f}% ({nb['countries'][n]['n']} days)" for n in names],
                                    hoverinfo="text"))
             fig.add_hline(y=0, line_color="#9aa5a1", line_width=1)
-            st.plotly_chart(style_fig(fig, 300), width="stretch")
+            plot(style_fig(fig, 300))
             c1, c2 = st.columns(2)
             with c1:
                 st.markdown("**Biggest drops**")
@@ -924,12 +987,12 @@ def stats_view():
         st.markdown("**Hours with a negative price, per year**")
         fig = go.Figure(go.Bar(x=[str(y["year"]) for y in ny], y=[y["hours"] for y in ny], marker_color=BLUE,
                                hovertext=[f"{y['year']}: {y['hours']} hours ({y['share']}% of the year)" for y in ny], hoverinfo="text"))
-        st.plotly_chart(style_fig(fig, 280), width="stretch")
+        plot(style_fig(fig, 280))
         st.markdown("**When do they happen?** Share of hours with a negative price, by month and hour of the day (%).")
         fig = go.Figure(go.Heatmap(z=S["negative_heat"], x=hours, y=[m[:3] for m in months], colorscale="Blues",
                                    colorbar=dict(title="%"), hovertemplate="%{y} %{x}:00: %{z:.0f}% of hours<extra></extra>"))
         fig.update_yaxes(autorange="reversed")
-        st.plotly_chart(style_fig(fig, 340), width="stretch")
+        plot(style_fig(fig, 340))
         st.caption("A negative price means producers pay to deliver power, typically when it is very windy or sunny and demand is low. "
                    "Your own bill follows the spot price, but tariffs and taxes keep the all-in price positive.")
     with t6:
@@ -950,7 +1013,7 @@ def stats_view():
                     fig = go.Figure(go.Bar(x=[r["label"] for r in rows], y=[r["mean"] for r in rows], marker_color=BLUE,
                                            hovertext=[f"{r['label']}: {r['mean']:+.0f}% ({r['n']} hours)" for r in rows], hoverinfo="text"))
                     fig.add_hline(y=0, line_color="#9aa5a1", line_width=1)
-                    st.plotly_chart(style_fig(fig, 300), width="stretch")
+                    plot(style_fig(fig, 300))
             st.caption("This is the same relationship the forecast model uses. It shows association, not proof of cause: windy periods are also often mild and wet.")
             sm = S.get("storm")
             if sm:
@@ -960,7 +1023,7 @@ def stats_view():
                 fig = go.Figure(go.Bar(x=[r["label"] for r in sm], y=[r["mean"] for r in sm], marker_color=BLUE,
                                        hovertext=[f"{r['label']} m/s: {r['mean']:+.0f}% ({r['n']} hours)" for r in sm], hoverinfo="text"))
                 fig.add_hline(y=0, line_color="#9aa5a1", line_width=1)
-                st.plotly_chart(style_fig(fig, 300), width="stretch")
+                plot(style_fig(fig, 300))
                 st.caption("Hours in each group: " + ", ".join(f"{r['label']}: {r['n']}" for r in sm) +
                            ". Rare groups are noisy. Denmark's turbines are only part of the picture, because Germany and the Netherlands have wind too, and the price follows the whole region.")
             dk = S.get("dunkelflaute")
@@ -1037,27 +1100,24 @@ def sun_view():
     days = days[days["day"] >= pd.Timestamp.now(tz=TZ).normalize().tz_localize(None)].reset_index(drop=True)
 
     top = days.loc[days["kwh"].idxmax()]
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Today", f"{days.iloc[0]['kwh']:.1f} kWh")
-    c1.caption(f"{days.iloc[0]['sun']:.1f} sun hours, about {days.iloc[0]['km']:.0f} km of driving")
+    items = [("Today", f"{days.iloc[0]['kwh']:.1f} kWh", f"{days.iloc[0]['sun']:.1f} sun hours, about {days.iloc[0]['km']:.0f} km of driving")]
     if len(days) > 1:
-        c2.metric("Tomorrow", f"{days.iloc[1]['kwh']:.1f} kWh")
-        c2.caption(f"{days.iloc[1]['sun']:.1f} sun hours, about {days.iloc[1]['km']:.0f} km")
-    c3.metric("Sunniest day", f"{top['label']}")
-    c3.caption(f"{top['kwh']:.1f} kWh, {top['sun']:.1f} sun hours, about {top['km']:.0f} km")
+        items.append(("Tomorrow", f"{days.iloc[1]['kwh']:.1f} kWh", f"{days.iloc[1]['sun']:.1f} sun hours, about {days.iloc[1]['km']:.0f} km"))
+    items.append(("Sunniest day", f"{top['label']}", f"{top['kwh']:.1f} kWh, {top['sun']:.1f} sun hours, about {top['km']:.0f} km"))
+    cards(items)
 
     fig = go.Figure(go.Bar(
         x=days["label"], y=days["kwh"], marker_color="#f2b134", text=[f"{v:.1f}" for v in days["kwh"]], textposition="outside",
         hovertext=[f"{r.label}: {r.kwh:.1f} kWh, {r.sun:.1f} sun hours" for r in days.itertuples()], hoverinfo="text"))
     fig.update_yaxes(title="kWh per day", rangemode="tozero")
-    st.plotly_chart(style_fig(fig, 280), width="stretch")
+    plot(style_fig(fig, 280))
 
     st.markdown("**Per day**")
     table = pd.DataFrame({
         "Day": days["label"], "Sun hours": days["sun"].map(lambda v: f"{v:.1f}"),
         "Expected (kWh)": days["kwh"].map(lambda v: f"{v:.1f}"), "≈ km of driving": days["km"].map(lambda v: f"{v:.0f}"),
         "Peak (kW)": days["peak"].map(lambda v: f"{v:.1f}"), "Best hours": days["best"]})
-    st.dataframe(table, hide_index=True, width="stretch")
+    st.dataframe(table.drop(columns=["Peak (kW)"]) if MOBILE else table, hide_index=True, width="stretch")
 
     hh = h[h["day"].isin(days["day"])]
     x = hh["start"] + pd.Timedelta(minutes=30)
@@ -1067,7 +1127,7 @@ def sun_view():
     add_day_labels(fig, hh["start"].min(), hh["start"].max() + pd.Timedelta(hours=1), lambda d: f"{pd.Timestamp(d):%a %d %b}")
     fig.update_yaxes(title="kW", rangemode="tozero")
     fig.update_xaxes(tickformat="%H", dtick=6 * 3600 * 1000)
-    st.plotly_chart(style_fig(fig, 320, margin=dict(l=10, r=10, t=56, b=10)), width="stretch")
+    plot(style_fig(fig, 320, margin=dict(l=10, r=10, t=56, b=10)))
     st.caption("Estimate = forecast sunshine on a panel with your tilt and direction × panel size × performance factor. "
                "The next 2 to 3 days are the most reliable; clouds are hard to forecast further out. In winter the sun is low, "
                "snow or shade can cut output, and the numbers are small. Compare a few days with the inverter's app and "
@@ -1142,9 +1202,10 @@ def plan_view(area, settings, live_mode, total):
     labels = list(day_labels.values())
     first_ok = (now.floor("h") + pd.Timedelta(hours=1)).tz_localize(None)
     i0 = labels.index(day_labels[first_ok.normalize()]) if first_ok.normalize() in day_labels else 0
-    p1, p2, p3, p4 = st.columns(4)
+    p1, p2 = st.columns(2)
     from_day = p1.selectbox("Plugged in from", labels, index=i0)
     from_time = p2.time_input("at", value=first_ok.time(), key="plan_from_time")
+    p3, p4 = st.columns(2)
     by_day = p3.selectbox("Ready by", labels, index=len(labels) - 1)
     by_time = p4.time_input("at ", value=pd.Timestamp("07:00").time(), key="plan_by_time")
     inv = {v: k for k, v in day_labels.items()}
@@ -1205,7 +1266,15 @@ def plan_view(area, settings, live_mode, total):
     for r in rows:
         r["Certainty"] = certainty[int(r["Certainty"])]
     table = pd.DataFrame(rows)
-    st.dataframe(table, hide_index=True, width="stretch")
+    if MOBILE:
+        for r in rows:
+            with st.container(border=True):
+                st.markdown(f"**{r['Plan']}** · {r['Sessions']} session{'s' if r['Sessions'] != 1 else ''}")
+                st.markdown(r["When"])
+                st.caption(f"avg {r['Average (kr/kWh)']} kr/kWh · total {r['Total cost (kr)']} kr (likely {r['Likely range (kr)']}) · "
+                           f"saves {r['Saving vs charging right away']} · {r['Certainty']}")
+    else:
+        st.dataframe(table, hide_index=True, width="stretch")
 
     one = cost_of(idx_of(plans["All in one go"])) if plans.get("All in one go") else None
     two = cost_of(idx_of(plans["Two sessions"])) if plans.get("Two sessions") else None
@@ -1224,7 +1293,7 @@ def plan_view(area, settings, live_mode, total):
     add_day_labels(fig, d["start"].min().tz_localize(None), d["end"].max().tz_localize(None), lambda dd: f"{pd.Timestamp(dd):%a %d %b}")
     fig.update_yaxes(title="kr/kWh (all included)", rangemode="tozero")
     fig.update_xaxes(tickformat="%H", dtick=6 * 3600 * 1000)
-    st.plotly_chart(style_fig(fig, 340, margin=dict(l=10, r=10, t=56, b=10)), width="stretch")
+    plot(style_fig(fig, 340, margin=dict(l=10, r=10, t=56, b=10)))
     st.caption("Green = the hours charged in the chosen plan, blue-grey = hours you could have used, pale = outside your plugged-in window. "
                "Only tomorrow's prices are certain; the later days are estimates and the plan will change as the real prices are published each afternoon. "
                "The hourly plan assumes the charger can start and stop within the hour.")
@@ -1251,8 +1320,9 @@ def find_window_hourly(d: pd.DataFrame, hours: int, now: pd.Timestamp):
 # ----------------------------------------------------------------------------
 # Sidebar
 # ----------------------------------------------------------------------------
-with st.sidebar:
-    st.header("Settings")
+with (st.expander("⚙️ Settings") if MOBILE else st.sidebar):
+    if not MOBILE:
+        st.header("Settings")
     area = st.selectbox(
         "Price area",
         ["DK1", "DK2"],
@@ -1273,7 +1343,9 @@ with st.sidebar:
         help="Live: DinEl's grid tariff and the national charges are read from Energinet's open data "
              "and update by themselves. Own values: the numbers below are used.",
     ) == "Live from Energinet"
-    with st.expander("My own values (øre/kWh, VAT included)"):
+    with (st.container(border=True) if MOBILE else st.expander("My own values (øre/kWh, VAT included)")):
+        if MOBILE:
+            st.markdown("**My own values (øre/kWh, VAT included)**")
         st.caption("Used when 'My own values' is chosen, or as a backup if live data is missing. "
                    "DinEl Tarif C: low 00–06, high 06–17 and 21–24, peak 17–21.")
         st.markdown("**Winter (Oct–Mar)**")
@@ -1300,9 +1372,13 @@ settings = {"addon": addon, "total": total, "winter": winter, "summer": summer, 
 # ----------------------------------------------------------------------------
 # Main page
 # ----------------------------------------------------------------------------
-st.title("⚡ Electricity price for charging")
-view = st.radio("View", ["Today and tomorrow", "Week ahead (estimate)", "Charging plan", "Sun forecast", "Statistics",
-                         "How the forecast works"], horizontal=True, label_visibility="collapsed")
+VIEWS = ["Today and tomorrow", "Week ahead (estimate)", "Charging plan", "Sun forecast", "Statistics", "How the forecast works"]
+if MOBILE:
+    st.markdown("### ⚡ Electricity price for charging")
+    view = st.selectbox("View", VIEWS, label_visibility="collapsed")
+else:
+    st.title("⚡ Electricity price for charging")
+    view = st.radio("View", VIEWS, horizontal=True, label_visibility="collapsed")
 if view.startswith("Charging"):
     plan_view(area, settings, live_mode, total)
     st.stop()
@@ -1375,24 +1451,21 @@ with st.container(border=True):
 hourly = slot >= pd.Timedelta(hours=1)
 cur = d[(d["start"] <= now) & (now < d["end"])]
 today_rows, tom_rows = d[d["start"].dt.date == today], d[d["start"].dt.date == tomorrow]
-cols = st.columns(5)
+items = []
 if len(cur):
     label = f"Right now ({BAND_NAMES[int(cur.iloc[0]['band'])]} tariff)" if total else "Right now"
-    cols[0].metric(label, f"{kr(cur.iloc[0]['price'])} kr")
-    cols[0].caption(f"{time_span(cur.iloc[0]['start'], cur.iloc[0]['end'], hourly)}")
+    items.append((label, f"{kr(cur.iloc[0]['price'])} kr", time_span(cur.iloc[0]["start"], cur.iloc[0]["end"], hourly)))
 else:
-    cols[0].metric("Right now", "–")
+    items.append(("Right now", "–", ""))
 if len(today_rows):
     lo_r, hi_r = today_rows.loc[today_rows["price"].idxmin()], today_rows.loc[today_rows["price"].idxmax()]
-    cols[1].metric("Lowest today", f"{kr(lo_r['price'])} kr")
-    cols[1].caption(time_span(lo_r["start"], lo_r["end"], hourly))
-    cols[2].metric("Highest today", f"{kr(hi_r['price'])} kr")
-    cols[2].caption(time_span(hi_r["start"], hi_r["end"], hourly))
-    cols[3].metric("Average today", f"{kr(today_rows['price'].mean())} kr")
+    items.append(("Lowest today", f"{kr(lo_r['price'])} kr", time_span(lo_r["start"], lo_r["end"], hourly)))
+    items.append(("Highest today", f"{kr(hi_r['price'])} kr", time_span(hi_r["start"], hi_r["end"], hourly)))
+    items.append(("Average today", f"{kr(today_rows['price'].mean())} kr", ""))
 else:
-    for c, n in zip(cols[1:4], ("Lowest today", "Highest today", "Average today")):
-        c.metric(n, "–")
-cols[4].metric("Average tomorrow", f"{kr(tom_rows['price'].mean())} kr" if len(tom_rows) else "After 13:00")
+    items += [(n, "–", "") for n in ("Lowest today", "Highest today", "Average today")]
+items.append(("Average tomorrow", f"{kr(tom_rows['price'].mean())} kr" if len(tom_rows) else "After 13:00", ""))
+cards(items)
 
 if total:
     lr = live_rates(recs, today) if (recs and live_mode) else None
@@ -1463,7 +1536,7 @@ else:
     
         hovermode="closest",
     )
-    st.plotly_chart(fig, width="stretch")
+    plot(fig)
     st.caption("The shaded band is the suggested charging window. Faded bars are in the past.")
 
 st.caption(
