@@ -55,7 +55,7 @@ BASE_CSS = (
     ".cg small{display:block;opacity:.7;line-height:1.3}"
     ".cg b{display:block;font-size:1.35rem;line-height:1.3}"
     "@media (max-width:640px){"
-    ".block-container,[data-testid='stMainBlockContainer']{padding:1rem .7rem 3rem !important}"
+    ".block-container,[data-testid='stMainBlockContainer']{padding:4.2rem .7rem 3rem !important}"
     "h1{font-size:1.6rem !important}h2,h3{font-size:1.25rem !important}"
     "[data-testid='stMetricValue']{font-size:1.5rem}"
     ".tg div{padding:9px 10px;font-size:.95rem}"
@@ -1318,6 +1318,17 @@ def find_window_hourly(d: pd.DataFrame, hours: int, now: pd.Timestamp):
 
 
 # ----------------------------------------------------------------------------
+# Title and navigation (before the settings, so that on a phone the Settings box comes right below the menu)
+# ----------------------------------------------------------------------------
+VIEWS = ["Today and tomorrow", "Week ahead (estimate)", "Charging plan", "Sun forecast", "Statistics", "How the forecast works"]
+if MOBILE:
+    st.markdown("### ⚡ Electricity price for charging")
+    view = st.selectbox("View", VIEWS, label_visibility="collapsed")
+else:
+    st.title("⚡ Electricity price for charging")
+    view = st.radio("View", VIEWS, horizontal=True, label_visibility="collapsed")
+
+# ----------------------------------------------------------------------------
 # Sidebar
 # ----------------------------------------------------------------------------
 with (st.expander("⚙️ Settings") if MOBILE else st.sidebar):
@@ -1372,13 +1383,6 @@ settings = {"addon": addon, "total": total, "winter": winter, "summer": summer, 
 # ----------------------------------------------------------------------------
 # Main page
 # ----------------------------------------------------------------------------
-VIEWS = ["Today and tomorrow", "Week ahead (estimate)", "Charging plan", "Sun forecast", "Statistics", "How the forecast works"]
-if MOBILE:
-    st.markdown("### ⚡ Electricity price for charging")
-    view = st.selectbox("View", VIEWS, label_visibility="collapsed")
-else:
-    st.title("⚡ Electricity price for charging")
-    view = st.radio("View", VIEWS, horizontal=True, label_visibility="collapsed")
 if view.startswith("Charging"):
     plan_view(area, settings, live_mode, total)
     st.stop()
